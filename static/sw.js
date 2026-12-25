@@ -1,4 +1,4 @@
-const CACHE_NAME = "nivis-v2-airplane-offline";
+const CACHE_NAME = "nivis-v3-data-integrity";
 const ASSETS = [
   "/",
   "/index.html",

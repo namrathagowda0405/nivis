@@ -9,9 +9,15 @@ infrastructure audit map.
 
 from __future__ import annotations
 import json
+import math
 from datetime import datetime, timezone
 
-# Real Odisha highway & untolled rural stretches (grounded in Odisha road safety audit zones)
+SEEDED_DATA_SOURCE = "SEEDED_ILLUSTRATIVE_DEMO (not field-measured)"
+ALLOWED_INPUT_MODES = ("sim", "video", "camera")
+ALLOWED_COORDINATE_SOURCES = ("device_gps_unverified", "device_gps", "demo_fallback_khurda")
+DEMO_FALLBACK_COORDS = (20.1825, 85.6168)
+
+# Seeded illustrative Odisha corridors (real corridor coordinates; visibility/OHI values are demo seeds, not field measurements)
 ODISHA_NIGHT_CORRIDORS = [
     {
         "id": "OD-NH16-KHD-01",
@@ -28,6 +34,12 @@ ODISHA_NIGHT_CORRIDORS = [
         "recommended_fix": "Median anti-glare screen (400m) + solar cat's-eye studs + 50 km/h night zone",
         "est_fix_cost_inr": 145000,
         "severity": "CRITICAL",
+        "record_type": "seeded_illustrative",
+        "is_seeded": True,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "data_source": SEEDED_DATA_SOURCE,
     },
     {
         "id": "OD-NH16-BLG-02",
@@ -44,6 +56,12 @@ ODISHA_NIGHT_CORRIDORS = [
         "recommended_fix": "Solar high-mast lighting at village entry + paved truck lay-by + rumble strips",
         "est_fix_cost_inr": 210000,
         "severity": "CRITICAL",
+        "record_type": "seeded_illustrative",
+        "is_seeded": True,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "data_source": SEEDED_DATA_SOURCE,
     },
     {
         "id": "OD-NH16-RMB-03",
@@ -60,6 +78,12 @@ ODISHA_NIGHT_CORRIDORS = [
         "recommended_fix": "Replace 18 Class-XI retroreflective chevron boards + curve solar blinkers",
         "est_fix_cost_inr": 68000,
         "severity": "HIGH",
+        "record_type": "seeded_illustrative",
+        "is_seeded": True,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "data_source": SEEDED_DATA_SOURCE,
     },
     {
         "id": "OD-SH13-PRK-04",
@@ -76,6 +100,12 @@ ODISHA_NIGHT_CORRIDORS = [
         "recommended_fix": "Retroreflective edge delineators + village gateway solar lights (300m)",
         "est_fix_cost_inr": 92000,
         "severity": "HIGH",
+        "record_type": "seeded_illustrative",
+        "is_seeded": True,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "data_source": SEEDED_DATA_SOURCE,
     },
     {
         "id": "OD-MDR-ATG-05",
@@ -92,6 +122,12 @@ ODISHA_NIGHT_CORRIDORS = [
         "recommended_fix": "Mandatory retroreflective tape drive at mandis + 45 km/h rural curve advisory",
         "est_fix_cost_inr": 38000,
         "severity": "HIGH",
+        "record_type": "seeded_illustrative",
+        "is_seeded": True,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "data_source": SEEDED_DATA_SOURCE,
     },
     {
         "id": "OD-NH16-MNG-06",
@@ -108,14 +144,88 @@ ODISHA_NIGHT_CORRIDORS = [
         "recommended_fix": "Anti-glare median bushes/screens + overnight OSRTC/fleet OHI audit",
         "est_fix_cost_inr": 115000,
         "severity": "MODERATE",
+        "record_type": "seeded_illustrative",
+        "is_seeded": True,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "data_source": SEEDED_DATA_SOURCE,
     },
 ]
+
+
+def build_session_provenance(
+    raw_input_mode: object,
+    raw_coordinate_source: object,
+    has_valid_coords: bool,
+    has_visibility: bool,
+) -> dict:
+    """
+    Validates client-supplied session provenance fields against allowed values
+    and assigns explicit, conservative labels. Session logs are never labeled
+    as validated field measurements.
+    """
+    mode = raw_input_mode if isinstance(raw_input_mode, str) and raw_input_mode in ALLOWED_INPUT_MODES else "unknown"
+    claimed_coord_src = (
+        raw_coordinate_source
+        if isinstance(raw_coordinate_source, str) and raw_coordinate_source in ALLOWED_COORDINATE_SOURCES
+        else None
+    )
+
+    if not has_valid_coords:
+        coord_src = "demo_fallback_khurda"
+    elif claimed_coord_src == "demo_fallback_khurda":
+        coord_src = "demo_fallback_khurda"
+    elif mode == "camera" and claimed_coord_src in ("device_gps_unverified", "device_gps"):
+        coord_src = "device_gps_unverified"
+    elif claimed_coord_src in ("device_gps_unverified", "device_gps"):
+        # Reject device GPS claim outside live camera mode
+        coord_src = "client_supplied_unverified"
+    else:
+        coord_src = "client_supplied_unverified" if mode in ("sim", "video", "camera") else "unspecified"
+
+    visibility_basis = "modelled_estimate" if has_visibility else "unassessable"
+
+    if mode == "sim":
+        record_type = "session_logged_simulation"
+        road_type = "Controlled Simulation Scenario (Session Log)"
+        data_source = "SESSION_LOG_SIMULATION (synthetic scenario, modelled D_vis; not field-measured)"
+    elif mode == "video":
+        record_type = "session_logged_video"
+        road_type = "Uploaded Video Session Log (Unverified)"
+        data_source = "SESSION_LOG_UPLOADED_VIDEO (modelled D_vis; not field-measured)"
+    elif mode == "camera":
+        record_type = "session_logged_live_camera"
+        road_type = "Live Camera Session Log (Unverified)"
+        data_source = "SESSION_LOG_LIVE_CAMERA (unverified session log, modelled D_vis; not validated field measurement)"
+    else:
+        record_type = "session_logged_unspecified"
+        road_type = "Session Log (Unspecified Source)"
+        data_source = "SESSION_LOG_UNSPECIFIED (legacy/unclassified client payload; not field-measured)"
+
+    return {
+        "record_type": record_type,
+        "is_seeded": False,
+        "input_mode": mode,
+        "coordinate_source": coord_src,
+        "visibility_basis": visibility_basis,
+        "road_type": road_type,
+        "data_source": data_source,
+    }
+
+
+def _is_valid_lat_lon(lat: object, lon: object) -> bool:
+    if isinstance(lat, bool) or isinstance(lon, bool):
+        return False
+    if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
+        return False
+    return math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
 
 
 def build_sanjaya_geojson(extra_events: list[dict] | None = None) -> dict:
     """
     Exports a CoERS Sanjaya / MoRTH GIS-compatible GeoJSON FeatureCollection
-    combining baseline Odisha rural corridors with live session-logged events.
+    combining seeded illustrative Odisha corridors with session-logged events.
     """
     features = []
     all_points = list(ODISHA_NIGHT_CORRIDORS)
@@ -123,13 +233,29 @@ def build_sanjaya_geojson(extra_events: list[dict] | None = None) -> dict:
         all_points.extend(extra_events)
 
     for pt in all_points:
+        lat = pt.get("lat")
+        lon = pt.get("lon")
+        geometry = {"type": "Point", "coordinates": [lon, lat]} if _is_valid_lat_lon(lat, lon) else None
+
+        is_seeded = bool(pt.get("is_seeded", False))
+        record_type = pt.get("record_type") or (
+            "seeded_illustrative" if is_seeded else "session_logged_unspecified"
+        )
+        visibility_basis = pt.get("visibility_basis") or (
+            "illustrative_seed"
+            if is_seeded
+            else ("modelled_estimate" if pt.get("measured_d_vis_m") is not None else "unassessable")
+        )
+        data_source = pt.get("data_source") or (
+            SEEDED_DATA_SOURCE
+            if is_seeded
+            else "SESSION_LOG_UNSPECIFIED (legacy/unclassified client payload; not field-measured)"
+        )
+
         features.append(
             {
                 "type": "Feature",
-                "geometry": {
-                    "type": "Point",
-                    "coordinates": [pt["lon"], pt["lat"]],
-                },
+                "geometry": geometry,
                 "properties": {
                     "hotspot_id": pt["id"],
                     "corridor_name": pt["name"],
@@ -143,7 +269,13 @@ def build_sanjaya_geojson(extra_events: list[dict] | None = None) -> dict:
                     "recommended_low_cost_fix": pt["recommended_fix"],
                     "estimated_fix_cost_inr": pt["est_fix_cost_inr"],
                     "severity": pt["severity"],
-                    "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
+                    "record_type": record_type,
+                    "is_seeded": is_seeded,
+                    "input_mode": pt.get("input_mode", "seeded" if is_seeded else "unknown"),
+                    "coordinate_source": pt.get("coordinate_source", "corridor_reference_coords" if is_seeded else "unspecified"),
+                    "visibility_basis": visibility_basis,
+                    "gps_accuracy_m": pt.get("gps_accuracy_m"),
+                    "data_source": data_source,
                     "exported_at_utc": datetime.now(timezone.utc).isoformat(),
                 },
             }

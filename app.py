@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import math
 import mimetypes
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse
@@ -20,9 +21,31 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT_DIR)
 
 from engine.speed_physics import evaluate_speed_safety
-from engine.sanjaya_audit import build_sanjaya_geojson, ODISHA_NIGHT_CORRIDORS
+from engine.sanjaya_audit import (
+    build_sanjaya_geojson,
+    build_session_provenance,
+    DEMO_FALLBACK_COORDS,
+    ODISHA_NIGHT_CORRIDORS,
+)
 
 LIVE_LOGGED_EVENTS: list[dict] = []
+
+
+def _parse_optional_float(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _clean_text(value, default: str) -> str:
+    if not isinstance(value, str):
+        return default
+    text = value.strip()
+    return text if text else default
 
 
 class NivisHandler(SimpleHTTPRequestHandler):
@@ -124,21 +147,67 @@ class NivisHandler(SimpleHTTPRequestHandler):
             return self._send_json(res.to_dict())
 
         if parsed.path == "/api/sanjaya/log":
+            raw_lat = _parse_optional_float(data.get("lat"))
+            raw_lon = _parse_optional_float(data.get("lon"))
+            has_valid_coords = (
+                raw_lat is not None
+                and raw_lon is not None
+                and -90.0 <= raw_lat <= 90.0
+                and -180.0 <= raw_lon <= 180.0
+            )
+            lat = round(raw_lat, 6) if has_valid_coords else DEMO_FALLBACK_COORDS[0]
+            lon = round(raw_lon, 6) if has_valid_coords else DEMO_FALLBACK_COORDS[1]
+
+            speed_val = _parse_optional_float(data.get("speed_kmh"))
+            d_vis_val = _parse_optional_float(data.get("d_vis_m"))
+            ohi_val = _parse_optional_float(data.get("ohi"))
+            gps_acc_val = _parse_optional_float(data.get("gps_accuracy_m"))
+            if gps_acc_val is not None and gps_acc_val < 0:
+                gps_acc_val = None
+
+            provenance = build_session_provenance(
+                raw_input_mode=data.get("input_mode"),
+                raw_coordinate_source=data.get("coordinate_source"),
+                has_valid_coords=has_valid_coords,
+                has_visibility=d_vis_val is not None,
+            )
+            if provenance["coordinate_source"] != "device_gps_unverified":
+                gps_acc_val = None
+
+            if ohi_val is None:
+                severity = "UNKNOWN"
+            elif ohi_val >= 1.8:
+                severity = "CRITICAL"
+            else:
+                severity = "HIGH"
+
+            default_district = (
+                "Khurda, Odisha (Demo Fallback Coords)"
+                if provenance["coordinate_source"] == "demo_fallback_khurda"
+                else "Odisha Corridor (Session Log)"
+            )
             event = {
                 "id": f"LIVE-LOG-{len(LIVE_LOGGED_EVENTS) + 1:02d}",
-                "name": str(data.get("name", "Live Phone Night-Glare Detection")),
-                "road_type": "Rural Highway (Live Crowdsourced Log)",
-                "district": str(data.get("district", "Odisha Corridor (Live)")),
-                "lat": float(data.get("lat", 20.2450)),
-                "lon": float(data.get("lon", 85.7920)),
-                "avg_night_speed_kmh": round(float(data.get("speed_kmh", 80)), 1),
-                "measured_d_vis_m": round(float(data.get("d_vis_m", 32)), 1),
-                "peak_ohi": round(float(data.get("ohi", 2.15)), 2),
+                "name": _clean_text(data.get("name"), "Session Night-Glare Event"),
+                "road_type": provenance["road_type"],
+                "district": _clean_text(data.get("district"), default_district),
+                "lat": lat,
+                "lon": lon,
+                "avg_night_speed_kmh": round(speed_val, 1) if speed_val is not None else None,
+                "measured_d_vis_m": round(d_vis_val, 1) if d_vis_val is not None else None,
+                "peak_ohi": round(ohi_val, 2) if ohi_val is not None else None,
                 "glare_events_per_night": 1,
-                "dominant_hazard": str(data.get("hazard", "Severe oncoming glare / high OHI logged live")),
+                "dominant_hazard": _clean_text(data.get("hazard"), "High OHI / glare session event (unverified)"),
                 "recommended_fix": "Audit for anti-glare screen / retroreflective studs / night speed limit",
                 "est_fix_cost_inr": 85000,
-                "severity": "CRITICAL" if float(data.get("ohi", 2.0)) >= 1.8 else "HIGH",
+                "severity": severity,
+                "record_type": provenance["record_type"],
+                "is_seeded": provenance["is_seeded"],
+                "input_mode": provenance["input_mode"],
+                "coordinate_source": provenance["coordinate_source"],
+                "visibility_basis": provenance["visibility_basis"],
+                "gps_accuracy_m": round(gps_acc_val, 1) if gps_acc_val is not None else None,
+                "data_source": provenance["data_source"],
             }
             LIVE_LOGGED_EVENTS.append(event)
             return self._send_json({"status": "logged", "event": event, "total_live_logs": len(LIVE_LOGGED_EVENTS)})
