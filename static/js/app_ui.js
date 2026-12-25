@@ -82,6 +82,9 @@ function playOfflineCue(cueKey) {
   }
 }
 
+const DEMO_FALLBACK_LAT = 20.1825;
+const DEMO_FALLBACK_LON = 85.6168;
+
 // State
 let inputMode = "sim"; // "sim" | "camera" | "video"
 let frameIdx = 0;
@@ -89,13 +92,16 @@ let simDistanceM = 80.0;
 let audioEnabled = false;
 let simulateOccluded = false;
 let liveStream = null;
+let cameraStartSeq = 0;
+let geoWatchId = null;
+let activeVideoObjectUrl = null;
 let latestMetrics = null;
 let sanjayaMap = null;
 let sanjayaMarkers = [];
 let forceOfflineMap = false;
 let gpsState = {
-  lat: 20.1825,
-  lon: 85.6168,
+  lat: DEMO_FALLBACK_LAT,
+  lon: DEMO_FALLBACK_LON,
   speedKmh: null,
   accuracyM: null,
   lastFixMs: null,
@@ -207,17 +213,24 @@ document.getElementById("btnSim").addEventListener("click", () => {
 
 // Live Phone Rear Camera / USB-C UVC Camera
 async function startCamera(deviceId = null) {
+  stopMedia();
+  const reqId = cameraStartSeq;
   try {
-    stopMedia();
     const constraints = {
       video: deviceId
         ? { deviceId: { exact: deviceId }, width: { ideal: 640 }, height: { ideal: 360 } }
         : { facingMode: { ideal: "environment" }, width: { ideal: 640 }, height: { ideal: 360 } },
       audio: false,
     };
-    liveStream = await navigator.mediaDevices.getUserMedia(constraints);
-    hiddenVideo.srcObject = liveStream;
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    if (reqId !== cameraStartSeq) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    liveStream = stream;
+    hiddenVideo.srcObject = stream;
     await hiddenVideo.play();
+    if (reqId !== cameraStartSeq) return;
     inputMode = "camera";
     processor.reset();
     hysteresis.reset();
@@ -225,6 +238,7 @@ async function startCamera(deviceId = null) {
     document.getElementById("btnSim").classList.remove("active-toggle");
 
     const devices = await navigator.mediaDevices.enumerateDevices();
+    if (reqId !== cameraStartSeq) return;
     const cams = devices.filter((d) => d.kind === "videoinput");
     if (cams.length > 1) {
       cameraSelect.innerHTML = cams
@@ -234,7 +248,11 @@ async function startCamera(deviceId = null) {
     }
 
     if ("geolocation" in navigator) {
-      navigator.geolocation.watchPosition(
+      if (geoWatchId !== null) {
+        navigator.geolocation.clearWatch(geoWatchId);
+        geoWatchId = null;
+      }
+      geoWatchId = navigator.geolocation.watchPosition(
         (pos) => {
           gpsState.lat = pos.coords.latitude;
           gpsState.lon = pos.coords.longitude;
@@ -252,6 +270,8 @@ async function startCamera(deviceId = null) {
       );
     }
   } catch {
+    if (reqId !== cameraStartSeq) return;
+    stopMedia();
     alert("Camera unavailable (note: mobile browsers require localhost via adb reverse or HTTPS). Use Controlled Scenarios or Upload .MP4.");
   }
 }
@@ -264,9 +284,17 @@ document.getElementById("videoUpload").addEventListener("change", async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
   stopMedia();
-  hiddenVideo.srcObject = null;
-  hiddenVideo.src = URL.createObjectURL(file);
-  await hiddenVideo.play();
+  const nextUrl = URL.createObjectURL(file);
+  activeVideoObjectUrl = nextUrl;
+  hiddenVideo.src = nextUrl;
+  try {
+    await hiddenVideo.play();
+  } catch {
+    if (activeVideoObjectUrl === nextUrl) {
+      stopMedia();
+    }
+    return;
+  }
   inputMode = "video";
   processor.reset();
   hysteresis.reset();
@@ -275,25 +303,75 @@ document.getElementById("videoUpload").addEventListener("change", async (e) => {
 });
 
 function stopMedia() {
+  cameraStartSeq++;
+  if (geoWatchId !== null && "geolocation" in navigator) {
+    navigator.geolocation.clearWatch(geoWatchId);
+    geoWatchId = null;
+  }
+  gpsState.lat = DEMO_FALLBACK_LAT;
+  gpsState.lon = DEMO_FALLBACK_LON;
+  gpsState.speedKmh = null;
+  gpsState.accuracyM = null;
+  gpsState.lastFixMs = null;
+  speedLabel.textContent = `${speedSlider.value} km/h`;
+
   if (liveStream) {
     liveStream.getTracks().forEach((t) => t.stop());
     liveStream = null;
   }
   hiddenVideo.pause();
+  if (hiddenVideo.srcObject) {
+    hiddenVideo.srcObject = null;
+  }
+  if (activeVideoObjectUrl) {
+    hiddenVideo.removeAttribute("src");
+    hiddenVideo.load();
+    URL.revokeObjectURL(activeVideoObjectUrl);
+    activeVideoObjectUrl = null;
+  }
 }
+
+window.addEventListener("beforeunload", stopMedia);
 
 // Log current high-OHI / glare event to Sanjaya backend
 document.getElementById("btnLogSanjaya").addEventListener("click", async () => {
-  if (!latestMetrics || latestMetrics.physics.riskLevel === "UNASSESSABLE") return;
+  const btn = document.getElementById("btnLogSanjaya");
+  if (
+    !latestMetrics ||
+    latestMetrics.physics.riskLevel === "UNASSESSABLE" ||
+    !Number.isFinite(latestMetrics.physics.dVis) ||
+    !Number.isFinite(latestMetrics.physics.ohi)
+  ) {
+    btn.textContent = "Cannot log: UNASSESSABLE";
+    setTimeout(() => (btn.textContent = "Log Glare Spot -> Sanjaya"), 2200);
+    return;
+  }
+
   const sc = scenarioSelect.options[scenarioSelect.selectedIndex].text;
+  const hasRealGps =
+    inputMode === "camera" &&
+    gpsState.lastFixMs !== null &&
+    Number.isFinite(gpsState.lat) &&
+    Number.isFinite(gpsState.lon);
+
+  const eventName =
+    inputMode === "sim"
+      ? `Simulation Log: ${sc.slice(0, 34)}`
+      : inputMode === "video"
+        ? "Uploaded Video Session Log"
+        : "Live Camera Session Log";
+
   const payload = {
-    name: `Live Log: ${sc.slice(0, 38)}`,
-    lat: +(gpsState.lat + (Math.random() - 0.5) * 0.04).toFixed(4),
-    lon: +(gpsState.lon + (Math.random() - 0.5) * 0.04).toFixed(4),
+    name: eventName,
+    lat: hasRealGps ? +gpsState.lat.toFixed(6) : DEMO_FALLBACK_LAT,
+    lon: hasRealGps ? +gpsState.lon.toFixed(6) : DEMO_FALLBACK_LON,
     speed_kmh: Number(speedSlider.value),
-    d_vis_m: latestMetrics.physics.dVis || 32,
-    ohi: latestMetrics.physics.ohi || 2.0,
-    hazard: `${latestMetrics.physics.riskLevel} logged in ${tierSelect.value}`,
+    d_vis_m: latestMetrics.physics.dVis,
+    ohi: latestMetrics.physics.ohi,
+    hazard: `${latestMetrics.physics.riskLevel} (${inputMode}, ${tierSelect.value}, modelled D_vis)`,
+    input_mode: inputMode,
+    coordinate_source: hasRealGps ? "device_gps_unverified" : "demo_fallback_khurda",
+    gps_accuracy_m: hasRealGps && Number.isFinite(gpsState.accuracyM) ? +gpsState.accuracyM.toFixed(1) : null,
   };
   try {
     const res = await fetch("/api/sanjaya/log", {
@@ -302,8 +380,8 @@ document.getElementById("btnLogSanjaya").addEventListener("click", async () => {
       body: JSON.stringify(payload),
     });
     const out = await res.json();
-    const btn = document.getElementById("btnLogSanjaya");
-    btn.textContent = `Logged #${out.total_live_logs} -> Sanjaya`;
+    const coordTag = out.event?.coordinate_source === "device_gps_unverified" ? "GPS unverified" : "demo coords";
+    btn.textContent = `Logged #${out.total_live_logs} (${coordTag})`;
     setTimeout(() => (btn.textContent = "Log Glare Spot -> Sanjaya"), 2200);
   } catch {}
 });
@@ -536,6 +614,27 @@ function tick() {
 setInterval(tick, 67);
 
 // TAB 2: Odisha Sanjaya Map + Airplane-Mode Offline SVG Corridor Fallback
+function formatProvenanceBadge(c) {
+  switch (c.record_type) {
+    case "seeded_illustrative":
+      return { text: "SEEDED DEMO", cls: "warn" };
+    case "session_logged_simulation":
+      return { text: "SIM LOG", cls: "muted" };
+    case "session_logged_video":
+      return { text: "VIDEO LOG", cls: "muted" };
+    case "session_logged_live_camera":
+      return { text: "CAMERA LOG", cls: "safe" };
+    case "session_logged_unspecified":
+      return { text: "SESSION LOG", cls: "muted" };
+    default:
+      return c.is_seeded ? { text: "SEEDED DEMO", cls: "warn" } : { text: "SESSION LOG", cls: "muted" };
+  }
+}
+
+function formatMetric(value, unit = "") {
+  return Number.isFinite(value) ? `${value}${unit}` : "N/A";
+}
+
 function renderOfflineCorridorSvg(corridors) {
   const svg = document.getElementById("offlineCorridorSvg");
   const infoEl = document.getElementById("offlineSelectedInfo");
@@ -582,12 +681,14 @@ function renderOfflineCorridorSvg(corridors) {
   }
 
   corridors.forEach((c, idx) => {
+    if (!Number.isFinite(c.lat) || !Number.isFinite(c.lon)) return;
     const p = proj(c.lat, c.lon);
     const col = c.severity === "CRITICAL" ? "#ef4444" : c.severity === "HIGH" ? "#f59e0b" : "#38bdf8";
+    const ohiTxt = Number.isFinite(c.peak_ohi) ? `${c.peak_ohi}x` : "N/A";
     html += `
       <g class="offline-pt" data-idx="${idx}" style="cursor:pointer;">
         <circle cx="${p.x}" cy="${p.y}" r="11" fill="${col}" fill-opacity="0.88" stroke="#ffffff" stroke-width="2"/>
-        <text x="${p.x + 15}" y="${p.y + 4}" fill="#e2e8f0" font-size="11" font-family="sans-serif" font-weight="600">${c.id} (OHI ${c.peak_ohi}x)</text>
+        <text x="${p.x + 15}" y="${p.y + 4}" fill="#e2e8f0" font-size="11" font-family="sans-serif" font-weight="600">${c.id} (OHI ${ohiTxt})</text>
       </g>
     `;
   });
@@ -596,7 +697,14 @@ function renderOfflineCorridorSvg(corridors) {
   svg.querySelectorAll(".offline-pt").forEach((el) => {
     el.addEventListener("click", () => {
       const c = corridors[Number(el.dataset.idx)];
-      infoEl.textContent = `${c.name} | Peak OHI ${c.peak_ohi}x (D_vis ${c.measured_d_vis_m}m @ ${c.avg_night_speed_kmh} km/h) | Fix: ${c.recommended_fix} (INR ${c.est_fix_cost_inr.toLocaleString("en-IN")})`;
+      const badge = formatProvenanceBadge(c);
+      const coordTag =
+        c.coordinate_source === "demo_fallback_khurda"
+          ? " | Demo Fallback Coords"
+          : c.coordinate_source === "device_gps_unverified"
+            ? " | Client GPS (unverified)"
+            : "";
+      infoEl.textContent = `[${badge.text}${coordTag}] ${c.name} | Peak OHI ${formatMetric(c.peak_ohi, "x")} (Est. D_vis ${formatMetric(c.measured_d_vis_m, "m")} @ ${formatMetric(c.avg_night_speed_kmh, " km/h")}) | Fix: ${c.recommended_fix} (INR ${c.est_fix_cost_inr.toLocaleString("en-IN")})`;
     });
   });
 }
@@ -637,14 +745,22 @@ async function initOrRefreshMap() {
       sanjayaMarkers.forEach((m) => sanjayaMap.removeLayer(m));
       sanjayaMarkers = [];
       corridors.forEach((c) => {
+        if (!Number.isFinite(c.lat) || !Number.isFinite(c.lon)) return;
         const col = c.severity === "CRITICAL" ? "#ef4444" : c.severity === "HIGH" ? "#f59e0b" : "#38bdf8";
+        const badge = formatProvenanceBadge(c);
+        const coordNote =
+          c.coordinate_source === "demo_fallback_khurda"
+            ? " (demo fallback coords)"
+            : c.coordinate_source === "device_gps_unverified"
+              ? " (client GPS, unverified)"
+              : "";
         const marker = L.circleMarker([c.lat, c.lon], {
           radius: 10, fillColor: col, color: "#fff", weight: 1.5, fillOpacity: 0.85,
         })
           .addTo(sanjayaMap)
           .bindPopup(
-            `<strong>${c.name}</strong><br/>` +
-            `<b>Peak OHI:</b> ${c.peak_ohi}x | <b>D_vis:</b> ${c.measured_d_vis_m}m @ ${c.avg_night_speed_kmh} km/h<br/>` +
+            `<strong>${c.name}</strong> <span class="pill ${badge.cls}">${badge.text}</span><br/>` +
+            `<b>Peak OHI:</b> ${formatMetric(c.peak_ohi, "x")} | <b>Est. D_vis:</b> ${formatMetric(c.measured_d_vis_m, "m")} @ ${formatMetric(c.avg_night_speed_kmh, " km/h")}${coordNote}<br/>` +
             `<b>Hazard:</b> ${c.dominant_hazard}<br/>` +
             `<b>Fix:</b> ${c.recommended_fix} (INR ${c.est_fix_cost_inr.toLocaleString("en-IN")})`
           );
@@ -656,15 +772,19 @@ async function initOrRefreshMap() {
   const tbody = document.querySelector("#corridorTable tbody");
   tbody.innerHTML = corridors
     .map(
-      (c) => `
+      (c) => {
+        const badge = formatProvenanceBadge(c);
+        const ohiCls = Number.isFinite(c.peak_ohi) ? (c.peak_ohi >= 2.0 ? "danger" : "warn") : "muted";
+        return `
       <tr>
-        <td><strong>${c.name}</strong><br/><span style="color:var(--muted);font-size:11px;">${c.district}</span></td>
+        <td><strong>${c.name}</strong> <span class="pill ${badge.cls}">${badge.text}</span><br/><span style="color:var(--muted);font-size:11px;">${c.district}</span></td>
         <td>${c.road_type}</td>
-        <td>${c.avg_night_speed_kmh} km/h / <strong>${c.measured_d_vis_m} m</strong></td>
-        <td><span class="pill ${c.peak_ohi >= 2.0 ? "danger" : "warn"}">${c.peak_ohi}x</span></td>
+        <td>${formatMetric(c.avg_night_speed_kmh, " km/h")} / <strong>${formatMetric(c.measured_d_vis_m, " m")}</strong></td>
+        <td><span class="pill ${ohiCls}">${formatMetric(c.peak_ohi, "x")}</span></td>
         <td>${c.recommended_fix}</td>
         <td><strong>INR ${c.est_fix_cost_inr.toLocaleString("en-IN")}</strong></td>
-      </tr>`
+      </tr>`;
+      }
     )
     .join("");
 }

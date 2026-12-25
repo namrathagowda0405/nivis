@@ -30,8 +30,14 @@
         "recommended_low_cost_fix": "Median anti-glare screen (400m) + solar cat's-eye studs + 50 km/h night zone",
         "estimated_fix_cost_inr": 145000,
         "severity": "CRITICAL",
-        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
-        "exported_at_utc": "2026-12-25T08:59:35.902022+00:00"
+        "record_type": "seeded_illustrative",
+        "is_seeded": true,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "gps_accuracy_m": null,
+        "data_source": "SEEDED_ILLUSTRATIVE_DEMO (not field-measured)",
+        "exported_at_utc": "2026-12-25T10:50:05.994406+00:00"
       }
     },
     {
@@ -56,8 +62,14 @@
         "recommended_low_cost_fix": "Solar high-mast lighting at village entry + paved truck lay-by + rumble strips",
         "estimated_fix_cost_inr": 210000,
         "severity": "CRITICAL",
-        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
-        "exported_at_utc": "2026-12-25T08:59:35.902043+00:00"
+        "record_type": "seeded_illustrative",
+        "is_seeded": true,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "gps_accuracy_m": null,
+        "data_source": "SEEDED_ILLUSTRATIVE_DEMO (not field-measured)",
+        "exported_at_utc": "2026-12-25T10:50:05.994428+00:00"
       }
     },
     {
@@ -82,8 +94,14 @@
         "recommended_low_cost_fix": "Replace 18 Class-XI retroreflective chevron boards + curve solar blinkers",
         "estimated_fix_cost_inr": 68000,
         "severity": "HIGH",
-        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
-        "exported_at_utc": "2026-12-25T08:59:35.902048+00:00"
+        "record_type": "seeded_illustrative",
+        "is_seeded": true,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "gps_accuracy_m": null,
+        "data_source": "SEEDED_ILLUSTRATIVE_DEMO (not field-measured)",
+        "exported_at_utc": "2026-12-25T10:50:05.994434+00:00"
       }
     },
     {
@@ -108,8 +126,14 @@
         "recommended_low_cost_fix": "Retroreflective edge delineators + village gateway solar lights (300m)",
         "estimated_fix_cost_inr": 92000,
         "severity": "HIGH",
-        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
-        "exported_at_utc": "2026-12-25T08:59:35.902052+00:00"
+        "record_type": "seeded_illustrative",
+        "is_seeded": true,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "gps_accuracy_m": null,
+        "data_source": "SEEDED_ILLUSTRATIVE_DEMO (not field-measured)",
+        "exported_at_utc": "2026-12-25T10:50:05.994438+00:00"
       }
     },
     {
@@ -134,8 +158,14 @@
         "recommended_low_cost_fix": "Mandatory retroreflective tape drive at mandis + 45 km/h rural curve advisory",
         "estimated_fix_cost_inr": 38000,
         "severity": "HIGH",
-        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
-        "exported_at_utc": "2026-12-25T08:59:35.902055+00:00"
+        "record_type": "seeded_illustrative",
+        "is_seeded": true,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "gps_accuracy_m": null,
+        "data_source": "SEEDED_ILLUSTRATIVE_DEMO (not field-measured)",
+        "exported_at_utc": "2026-12-25T10:50:05.994441+00:00"
       }
     },
     {
@@ -160,8 +190,14 @@
         "recommended_low_cost_fix": "Anti-glare median bushes/screens + overnight OSRTC/fleet OHI audit",
         "estimated_fix_cost_inr": 115000,
         "severity": "MODERATE",
-        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
-        "exported_at_utc": "2026-12-25T08:59:35.902058+00:00"
+        "record_type": "seeded_illustrative",
+        "is_seeded": true,
+        "input_mode": "seeded",
+        "coordinate_source": "corridor_reference_coords",
+        "visibility_basis": "illustrative_seed",
+        "gps_accuracy_m": null,
+        "data_source": "SEEDED_ILLUSTRATIVE_DEMO (not field-measured)",
+        "exported_at_utc": "2026-12-25T10:50:05.994445+00:00"
       }
     }
   ]
