@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#05070c" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-  <title>NIVIS — Night Infrared Visibility &amp; IRC Speed</title>
+  <title>NIVIS - Night Infrared Visibility &amp; IRC Speed</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <link rel="stylesheet" href="/css/styles.css" />
 </head>
@@ -16,16 +16,16 @@
       <div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <h1>NIVIS</h1>
-          <span class="brand-badge">TRACK 1 • OFFLINE MOBILE PWA</span>
+          <span class="brand-badge">TRACK 1 | OFFLINE MOBILE PWA</span>
         </div>
-        <p>Night Infrared Visibility &amp; IRC Speed • OHI Safe-Speed Guard • CoERS Sanjaya Audit</p>
+        <p>Night Infrared Visibility &amp; IRC Speed | OHI Clamped Safe-Speed Guard | CoERS Sanjaya Audit</p>
       </div>
     </div>
     <nav class="tabs">
       <button class="active" data-tab="tab-live">1. Live Split-Screen &amp; Cockpit</button>
       <button data-tab="tab-map">2. Odisha Sanjaya Audit Map</button>
-      <button data-tab="tab-bench">3. Honest Failure Benchmarks</button>
-      <button data-tab="tab-hw">4. ₹1,500 850nm NIR Pod</button>
+      <button data-tab="tab-bench">3. Synthetic Stress-Test &amp; Limits</button>
+      <button data-tab="tab-hw">4. Tier-2 850nm Optical Roadmap</button>
     </nav>
   </header>
 
@@ -34,33 +34,33 @@
     <section id="tab-live" class="tab-panel active">
       <div class="card">
         <div class="card-title">
-          <span>On-Device Real-Time Engine Controls (Runs Offline on Any ₹6,000 Android Phone)</span>
+          <span>On-Device Real-Time Engine Controls (480x270 ROI, 100% Airplane-Mode Offline)</span>
           <span id="perfPill" class="pill safe">Engine: Ready</span>
         </div>
 
         <div class="controls-grid">
           <label class="ctrl">
-            Input Source / Rural Test Condition
+            Controlled Test Condition
             <select id="scenarioSelect">
-              <option value="led_glare_backlit_cattle">1. NH-16 Night: 6000K White LED Glare + Unlit Cattle</option>
-              <option value="pitch_black_black_clothes">2. Pitch-Black Rural SH: Matte-Black Clothes (Photon Limit)</option>
-              <option value="pitch_black_parked_tractor">3. Pitch-Black Road: Stationary Unlit Tractor-Trolley</option>
-              <option value="heavy_rain_wipers_glare">4. Heavy Monsoon Rain + Wipers + Wet Glare</option>
-              <option value="halogen_glare_bumpy_road">5. Older Halogen Truck (IR Glare) + Bumpy Pothole Shake</option>
-              <option value="daytime_rural_village">6. Daytime Rural Village Transition</option>
+              <option value="led_glare_backlit_cattle">1. NH-16 Night: 6000K White LED Glare + Unlit Cattle (80 limit)</option>
+              <option value="pitch_black_black_clothes">2. Pitch-Black Rural SH: Matte-Black Clothes (80 limit)</option>
+              <option value="pitch_black_parked_tractor">3. Pitch-Black Road: Stationary Unlit Tractor (80 limit)</option>
+              <option value="heavy_rain_wipers_glare">4. Heavy Monsoon Rain + Wipers + Wet Glare (80 limit)</option>
+              <option value="halogen_glare_bumpy_road">5. Older Halogen Truck (IR Glare) + Bumpy Shake (80 limit)</option>
+              <option value="daytime_rural_village">6. Daytime Rural Village Entry (40 km/h Posted Limit)</option>
             </select>
           </label>
 
           <label class="ctrl">
-            Sensor Architecture Tier
+            Sensor Tier
             <select id="tierSelect">
-              <option value="tier1_phone_rgb">Tier-1: ₹0 Bare Budget Phone (Visible RGB)</option>
-              <option value="tier2_nir_850nm">Tier-2: +₹1,500 USB-C 850 nm NIR Pod</option>
+              <option value="tier1_phone_rgb">Tier-1: INR 0 Bare Phone (Working PoC Today)</option>
+              <option value="tier2_nir_850nm">Tier-2: +INR 1,500 850 nm NIR (Optical Roadmap)</option>
             </select>
           </label>
 
           <label class="ctrl">
-            Vehicle Braking Profile (IRC:73)
+            Vehicle Profile (IRC:73)
             <select id="vehicleSelect">
               <option value="car">Passenger Car / Cab</option>
               <option value="heavy_truck_bus">Heavy Truck / Overnight Bus</option>
@@ -69,8 +69,23 @@
           </label>
 
           <label class="ctrl">
-            Current Speed: <strong id="speedLabel" style="color:#f8fafc;">78 km/h</strong>
-            <input id="speedSlider" type="range" min="25" max="100" value="78" />
+            Posted Limit (V_posted)
+            <select id="postedSelect">
+              <option value="auto">Auto by Scenario</option>
+              <option value="40">40 km/h (Rural Village)</option>
+              <option value="60">60 km/h (Rural State Hwy)</option>
+              <option value="80">80 km/h (National Hwy)</option>
+            </select>
+          </label>
+
+          <label class="ctrl">
+            Driven Speed: <strong id="speedLabel" style="color:#f8fafc;">78 km/h</strong>
+            <input id="speedSlider" type="range" min="20" max="100" value="78" />
+          </label>
+
+          <label class="ctrl">
+            Horizon Y-Offset: <strong id="horizonLabel" style="color:#f8fafc;">43%</strong>
+            <input id="horizonSlider" type="range" min="35" max="65" value="43" />
           </label>
         </div>
 
@@ -81,34 +96,35 @@
             Upload Real .MP4 Dashcam
             <input id="videoUpload" type="file" accept="video/*" style="display:none;" />
           </label>
-          <button id="btnSim" class="btn active-toggle">Built-In Physics Scenarios</button>
-          <button id="btnVoice" class="btn">Voice Alerts: OFF</button>
-          <button id="btnCockpit" class="btn amber">Night-Vision Cockpit HUD</button>
-          <button id="btnLogSanjaya" class="btn danger">Log Glare Spot → Sanjaya</button>
+          <button id="btnSim" class="btn active-toggle">Controlled Physics Scenarios</button>
+          <button id="btnAudio" class="btn">Offline Audio Cues: OFF</button>
+          <button id="btnOcclude" class="btn">Test Occluded Lens</button>
+          <button id="btnCockpit" class="btn amber">Night Cockpit HUD</button>
+          <button id="btnLogSanjaya" class="btn danger">Log Glare Spot -&gt; Sanjaya</button>
         </div>
       </div>
 
-      <!-- SIDE-BY-SIDE LIVE COMPARISON -->
+      <!-- SIDE-BY-SIDE LIVE COMPARISON (480x270) -->
       <div class="split-grid">
         <div class="video-box">
           <div class="video-header">
-            <span>LEFT: Standard Raw RGB Detector (Baseline)</span>
+            <span>LEFT: Standard Raw RGB Baseline</span>
             <span id="baseStatus" class="pill muted">Scanning...</span>
           </div>
-          <canvas id="canvasBaseline" width="320" height="180"></canvas>
+          <canvas id="canvasBaseline" width="480" height="270"></canvas>
         </div>
         <div class="video-box">
           <div class="video-header">
-            <span id="nivisTitle">RIGHT: NIVIS (Glare-Veil + Stack + OHI)</span>
+            <span id="nivisTitle">RIGHT: NIVIS Tier-1 (480x270 1D Parity + Veil Subtraction)</span>
             <span id="nivisStatus" class="pill safe">Active</span>
           </div>
-          <canvas id="canvasNivis" width="320" height="180"></canvas>
+          <canvas id="canvasNivis" width="480" height="270"></canvas>
         </div>
       </div>
 
       <!-- LIVE OHI SPEED SAFETY METRICS -->
       <div id="advisoryBanner" class="advisory-banner SAFE">
-        <span id="advisoryText">Initializing live visibility &amp; braking physics...</span>
+        <span id="advisoryText">Initializing live visibility and braking physics...</span>
         <span id="visionModePill" class="pill muted">MODE: INIT</span>
       </div>
 
@@ -116,17 +132,17 @@
         <div class="kpi">
           <div class="k-label">OHI (d_stop / D_vis)</div>
           <div id="kpiOhi" class="k-val" style="color:var(--amber);">--</div>
-          <div class="k-sub">&gt; 1.00 = Outdriving Headlights</div>
+          <div id="kpiHystSub" class="k-sub">Hysteresis: &gt;1.15x (1s) / &lt;0.95x</div>
         </div>
         <div class="kpi">
-          <div class="k-label">Live Safe Speed V_safe</div>
+          <div class="k-label">HUD Safe Advisory</div>
           <div id="kpiVsafe" class="k-val" style="color:var(--green);">-- km/h</div>
-          <div class="k-sub">Physics max stoppable speed</div>
+          <div id="kpiClampSub" class="k-sub">min(V_vis, V_curve, V_posted)</div>
         </div>
         <div class="kpi">
           <div class="k-label">Measured Visibility D_vis</div>
           <div id="kpiDvis" class="k-val" style="color:var(--cyan);">-- m</div>
-          <div id="kpiGlareSub" class="k-sub">Glare Index: --</div>
+          <div id="kpiGlareSub" class="k-sub">Smoothed Glare: --</div>
         </div>
         <div class="kpi">
           <div class="k-label">IRC Braking Distance</div>
@@ -134,35 +150,45 @@
           <div id="kpiGapSub" class="k-sub">Blind Gap: -- m</div>
         </div>
         <div class="kpi">
-          <div class="k-label">Obstacle Assist (20–75m)</div>
+          <div class="k-label">Hazard Assist (ROI)</div>
           <div id="kpiObs" class="k-val" style="font-size:18px;">Clear</div>
           <div id="kpiTtc" class="k-sub">Looming TTC: --</div>
         </div>
         <div class="kpi">
-          <div class="k-label">On-Device Speed</div>
+          <div class="k-label">On-Device Latency</div>
           <div id="kpiMs" class="k-val" style="font-size:20px;color:#cbd5e1;">-- ms</div>
-          <div class="k-sub">0 KB Internet • &lt;35 MB RAM</div>
+          <div class="k-sub">480x270 | 0 KB Net | &lt;35 MB</div>
         </div>
       </div>
 
       <video id="hiddenVideo" playsinline muted loop style="display:none;"></video>
-      <canvas id="sourceCanvas" width="320" height="180" style="display:none;"></canvas>
+      <canvas id="sourceCanvas" width="480" height="270" style="display:none;"></canvas>
     </section>
 
-    <!-- TAB 2: ODISHA NIGHT-GLARE AUDIT MAP (COERS SANJAYA) -->
+    <!-- TAB 2: ODISHA NIGHT-GLARE AUDIT MAP (COERS SANJAYA + OFFLINE FALLBACK) -->
     <section id="tab-map" class="tab-panel">
       <div class="card">
         <div class="card-title">
-          <span>Crowdsourced Odisha Rural Night-Glare &amp; Blind-Overspeed Audit Map (NH-16 &amp; Untolled SHs)</span>
-          <a href="/api/sanjaya/download" class="btn primary" style="text-decoration:none;">Download CoERS Sanjaya GeoJSON</a>
+          <span>Crowdsourced Odisha Rural Night-Glare Audit Map (NH-16 &amp; Untolled SHs)</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="btnToggleOfflineMap" class="btn">Toggle Offline SVG Map</button>
+            <a href="/api/sanjaya/download" class="btn primary" style="text-decoration:none;">Download CoERS Sanjaya GeoJSON</a>
+          </div>
         </div>
         <p style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
-          Every overnight State Bus (OSRTC), cab, or patrol phone silently stores 2 KB offline telemetry pings when <strong>OHI &gt; 1.25</strong> or severe oncoming glare occurs, then syncs on Wi-Fi/4G to replace ₹12L inspection vans.
+          Every overnight State Bus (OSRTC), cab, or patrol phone stores 2 KB offline telemetry pings when <strong>OHI &gt; 1.15</strong> or severe oncoming glare occurs, syncing on Wi-Fi/4G. Includes an automatic Airplane-Mode SVG corridor fallback if online map tiles are unreachable.
         </p>
         <div id="sanjayaMap"></div>
+        <div id="offlineMapWrap" style="display:none;background:#08101e;border:1px solid var(--border);border-radius:10px;padding:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+            <strong style="font-size:13px;color:#34d399;">Offline Odisha Corridor Map (Airplane-Mode Fallback - Click Any Hotspot)</strong>
+            <span id="offlineSelectedInfo" style="font-size:12px;color:#fde68a;">Click a circular marker to inspect OHI and fix prescription.</span>
+          </div>
+          <svg id="offlineCorridorSvg" viewBox="0 0 820 340" style="width:100%;height:auto;display:block;border-radius:8px;background:#0b1324;"></svg>
+        </div>
       </div>
       <div class="card">
-        <div class="card-title"><span>Prioritized Low-Cost Rural Infrastructure Fixes (Auto-Generated)</span></div>
+        <div class="card-title"><span>Prioritized Low-Cost Rural Infrastructure Fixes</span></div>
         <div class="table-wrap">
           <table id="corridorTable">
             <thead>
@@ -181,59 +207,69 @@
       </div>
     </section>
 
-    <!-- TAB 3: HONEST 6-CONDITION BENCHMARK & FAILURE REPORT -->
+    <!-- TAB 3: CONTROLLED SYNTHETIC PHYSICS STRESS-TEST & REAL VIDEO VERIFICATION -->
     <section id="tab-bench" class="tab-panel">
       <div class="card">
         <div class="card-title">
-          <span>Reproducible 6-Condition Honest Stress-Test (Generated Directly From <code>python benchmark_failures.py</code>)</span>
+          <span>Controlled Synthetic Physics Stress-Test (Deterministic Edge-Case Verification)</span>
           <span id="benchCpuPill" class="pill safe">Loading...</span>
         </div>
-        <img src="/assets/benchmark_charts.png" alt="NIVIS 6-condition benchmark charts" class="responsive-img" />
+        <p style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
+          Generated deterministically via <code>python benchmark_failures.py</code>. For real Indian night dashcam/phone <code>.mp4</code> verification, run <code>python evaluate_real_video.py --input sample_data/your_clip.mp4 --speed 70</code> or upload any <code>.mp4</code> in Tab 1.
+        </p>
+        <img src="/assets/benchmark_charts.png" alt="NIVIS Controlled Synthetic Physics Stress-Test Charts" class="responsive-img" />
         <div class="table-wrap" style="margin-top:14px;">
           <table id="benchTable">
             <thead>
               <tr>
-                <th>Condition</th>
+                <th>Controlled Condition</th>
                 <th>Baseline First Detect</th>
-                <th>Tier-1 (₹0 Phone)</th>
-                <th>Tier-2 (850nm NIR)</th>
+                <th>Tier-1 (INR 0 Phone)</th>
+                <th>Tier-2 (850nm Roadmap)</th>
                 <th>Recall (Base / T1 / T2)</th>
-                <th>FP Frames (Base / T1 / T2)</th>
-                <th>Live OHI → V_safe</th>
+                <th>FP Frames</th>
+                <th>OHI -&gt; Clamped V_advisory (HUD)</th>
               </tr>
             </thead>
             <tbody></tbody>
           </table>
         </div>
+        <div id="failsafeStrip" class="honest-box" style="background:rgba(16,185,129,0.09);border-color:rgba(16,185,129,0.45);margin-top:12px;">
+          <strong style="color:#34d399;font-size:13px;">Fail-Safe UNASSESSABLE &amp; Glare Recovery Unit Verification:</strong>
+          <div id="failsafeDetails" style="font-size:12.5px;color:#d1fae5;margin-top:4px;">Loading...</div>
+        </div>
         <div class="honest-box">
-          <strong style="color:#fbbf24;font-size:13.5px;">Honest Failure Modes &amp; Physical Limits (Never Inflated):</strong>
+          <strong style="color:#fbbf24;font-size:13.5px;">Honest Failure Modes &amp; Real Night Footage Challenges:</strong>
           <ul id="honestLimitsList"></ul>
         </div>
       </div>
     </section>
 
-    <!-- TAB 4: ₹1,500 TIER-2 850nm NIR HARDWARE POD -->
+    <!-- TAB 4: TIER-2 850nm OPTICAL EXTENSION / HARDWARE ROADMAP -->
     <section id="tab-hw" class="tab-panel">
       <div class="card">
         <div class="card-title">
-          <span>Tier-2 Physics Upgrade: ₹1,500 Plug-and-Play 850 nm NIR Spectral-Split USB-C Pod</span>
-          <span class="pill warn">Fixes Visible Photon Limit of Black Clothes + 6000K LED Glare</span>
+          <span>Tier-2 Validated Optical Extension / Hardware Roadmap: INR 1,500 850 nm NIR Pod</span>
+          <span class="pill warn">Tier-1 = Working PoC Today | Tier-2 = Optical Roadmap</span>
         </div>
-        <p style="font-size:13px;color:#cbd5e1;margin-bottom:12px;">
-          A bare ₹6,000 phone camera obeys visible-light physics: matte-black cotton absorbs ~96.5% of 400–700 nm light. Plugging a ₹1,500 <strong>850 nm NoIR UVC camera + bandpass filter + 12V IR illuminator</strong> into the same phone via USB-C exploits two optical facts: <strong>(1) commercial black cotton reflects 45–80% of 850 nm NIR</strong>, and <strong>(2) modern 6000K White LED headlights emit &lt;3% energy at 850 nm</strong>—so oncoming LED glare physically vanishes before touching the sensor!
+        <p style="font-size:13px;color:#cbd5e1;margin-bottom:10px;">
+          <strong>Why Tier-2 Exists:</strong> A bare INR 6,000 phone obeys visible-light physics (matte-black cotton absorbs ~96.5% of 400-700 nm light). At <strong>850 nm NIR</strong>, dyed cotton reflects <strong>45-80%</strong> while 6000K White LED headlights emit <strong>&lt;3%</strong>. Mounting a compact 12V 850 nm IR illuminator <strong>externally on the front bumper/grille (IP65)</strong> avoids interior windshield IR backscatter and PVB solar-glass attenuation, delivering a realistic <strong>35 to 55 m</strong> effective night envelope.
         </p>
-        <img src="/assets/nir_pod_schematic.svg" alt="850nm NIR Spectral Split Hardware Schematic" class="responsive-img" />
+        <p style="font-size:12.5px;color:#fde68a;margin-bottom:12px;">
+          <strong>Honest Physical &amp; Platform Notes:</strong> (1) Carbon-black targets (rubber tires, wet asphalt) remain low-reflectance at 850 nm; older Halogen trucks still emit ~46% relative IR. (2) Because 850 nm lies in the human retinal hazard band (no blink reflex), the external emitter requires <strong>IEC 62471 Class 1</strong> beam-divergence and power capping. (3) Browser <code>getUserMedia</code> supports USB-C UVC cameras on desktop and Android 14+ Camera2-UVC devices; older Android Go phones require a lightweight native Android <code>libuvc</code> bridge.
+        </p>
+        <img src="/assets/nir_pod_schematic.svg" alt="NIVIS Tier-2 850nm NIR Spectral-Split Schematic" class="responsive-img" />
         <div class="table-wrap" style="margin-top:14px;">
           <table>
             <thead>
-              <tr><th>Component</th><th>Specification</th><th>Unit Cost (₹)</th><th>Purpose</th></tr>
+              <tr><th>Component</th><th>Specification &amp; Mounting</th><th>Est. Cost (INR)</th><th>Purpose</th></tr>
             </thead>
             <tbody>
-              <tr><td>USB-C UVC NoIR Camera</td><td>720p/1080p OV2710 / IMX291 without IR-cut glass</td><td><strong>₹600</strong></td><td>Plugs straight into Android phone USB-C OTG</td></tr>
-              <tr><td>850 nm Bandpass Filter</td><td>850 nm ± 25 nm OD3 visible-blocking glass</td><td><strong>₹150</strong></td><td>Physically strips &gt;95% of oncoming White LED glare</td></tr>
-              <tr><td>12V 850 nm IR Spotlight</td><td>12W–15W 30° focused array (12V car socket)</td><td><strong>₹650</strong></td><td>Invisible 50–75 m night illumination (zero glare to others)</td></tr>
-              <tr><td>Anti-Reflection Hood + Clip</td><td>Matte-black 3D-printed windshield shroud</td><td><strong>₹100</strong></td><td>Blocks dashboard reflection on windshield glass</td></tr>
-              <tr><td colspan="2"><strong>TOTAL TIER-2 HARDWARE ADD-ON (Plugs Into Existing ₹6,000 Phone)</strong></td><td><strong style="color:#34d399;font-size:15px;">₹1,500</strong></td><td><strong>~160× cheaper than OEM ADAS; ~15× cheaper than thermal</strong></td></tr>
+              <tr><td>USB-C UVC NoIR Camera</td><td>720p/1080p OV2710 / IMX291 without IR-cut (clean wiper zone or exterior)</td><td><strong>INR 600</strong></td><td>Captures 850 nm stream on desktop / Android 14+ UVC or native libuvc bridge</td></tr>
+              <tr><td>850 nm Bandpass Filter</td><td>850 nm +/- 25 nm OD3 visible-blocking glass</td><td><strong>INR 150</strong></td><td>Physically strips &gt;95% of oncoming 6000K White LED glare</td></tr>
+              <tr><td>External IP65 12V 850 nm IR Emitter</td><td>IEC 62471 Class-1 capped wide/focused emitter mounted on <strong>exterior bumper/grille</strong></td><td><strong>INR 650</strong></td><td>Avoids windshield IR backscatter &amp; PVB glass loss; 35 to 55 m realistic reach</td></tr>
+              <tr><td>Anti-Reflection Lens Hood + Clip</td><td>Matte-black windshield shroud / IP65 bracket</td><td><strong>INR 100</strong></td><td>Suppresses interior dashboard reflection on glass</td></tr>
+              <tr><td colspan="2"><strong>TOTAL TIER-2 HARDWARE ROADMAP ADD-ON (Plugs Into Existing Phone)</strong></td><td><strong style="color:#34d399;font-size:15px;">INR 1,500</strong></td><td><strong>Tier-1 PWA runs today at INR 0; Tier-2 extends dark-cloth physics</strong></td></tr>
             </tbody>
           </table>
         </div>
@@ -244,19 +280,19 @@
   <!-- NIGHT-VISION-SAFE PITCH-BLACK MOBILE COCKPIT HUD -->
   <div id="nightCockpit">
     <div class="hud-top">
-      <span id="hudTier">NIVIS NIGHT COCKPIT • SCOTOPIC-SAFE RED/AMBER</span>
+      <span id="hudTier">NIVIS NIGHT COCKPIT | SCOTOPIC-SAFE RED/AMBER</span>
       <button id="btnCloseCockpit" class="btn danger">Exit HUD</button>
     </div>
     <div class="hud-center">
-      <div style="font-size:13px;color:#b45309;letter-spacing:1.2px;">CURRENT SPEED (KM/H)</div>
+      <div style="font-size:13px;color:#b45309;letter-spacing:1.2px;">DRIVEN SPEED (KM/H)</div>
       <div id="hudSpeed" class="hud-speed">78</div>
-      <div id="hudSafe" class="hud-safe">SAFE LIMIT: 48 KM/H</div>
-      <div id="hudAlert" class="hud-alert">OUTDRIVING VISIBILITY — SLOW DOWN</div>
+      <div id="hudSafe" class="hud-safe">SAFE ADVISORY: 50 KM/H</div>
+      <div id="hudAlert" class="hud-alert">OUTDRIVING VISIBILITY: SLOW DOWN</div>
     </div>
     <div class="hud-stats">
       <div>VISIBILITY<strong id="hudDvis">38 m</strong></div>
       <div>STOPPING<strong id="hudDstop">88 m</strong></div>
-      <div>OHI RATIO<strong id="hudOhi">2.31×</strong></div>
+      <div>OHI RATIO<strong id="hudOhi">2.31x</strong></div>
     </div>
   </div>
 

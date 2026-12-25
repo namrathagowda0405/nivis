@@ -3,15 +3,19 @@ IRC:73 / IRC:SP:84 Braking Physics & Holladay-Stiles Visibility-Bounded Speed En
 
 Computes:
   1. Stopping Sight Distance d_stop(v, mu, grade, vehicle_class)
-  2. Live Effective Visible Distance D_vis(glare_index, ambient_lux, rain_level, mode)
+  2. Live Effective Visible Distance D_vis(glare_index, weather, tier, lamp)
   3. Overdriving-Your-Headlights Index: OHI = d_stop / D_vis
-  4. Exact Safe Speed Ceiling V_safe (km/h) such that d_stop(V_safe) <= D_vis
+  4. Clamped Advisory Speed: V_advisory = min(V_visibility, V_curve, V_posted)
+     - Exact 1-decimal floats kept for benchmark JSON logs
+     - Conservative floor to nearest 5 km/h for driver HUD & audio cues
+  5. Fail-safe UNASSESSABLE state (occluded/blurred camera or stale/low-accuracy live GPS)
+  6. Asymmetric glare smoothing (fast attack alpha=0.65, slow decay tau=2.5s) & OHI hysteresis
 """
 
 from __future__ import annotations
 import math
 from dataclasses import dataclass, asdict
-from typing import Literal
+from typing import Literal, Optional
 
 VehicleClass = Literal["car", "heavy_truck_bus", "two_wheeler"]
 WeatherMode = Literal["dry", "light_rain", "heavy_rain", "dense_fog"]
@@ -19,41 +23,37 @@ SensorTier = Literal["tier1_phone_rgb", "tier2_nir_850nm"]
 
 GRAVITY = 9.81
 
-# IRC:73 / IRC:SP:84 conservative longitudinal friction & reaction parameters
-# Heavy commercial vehicles in India have longer pneumatic brake-lag + lower deceleration.
 VEHICLE_PROFILES = {
     "car": {
         "label": "Passenger Car / Cab",
-        "reaction_time_s": 2.0,     # Night/unexpected rural hazard perception-reaction (IRC uses 2.5s design, 2.0s active alert)
+        "reaction_time_s": 2.0,
         "brake_efficiency": 1.00,
         "low_beam_reach_m": 58.0,
         "eye_height_m": 1.20,
     },
     "heavy_truck_bus": {
         "label": "Heavy Truck / Overnight Bus",
-        "reaction_time_s": 2.4,     # Includes air-brake actuation lag (~0.4s)
+        "reaction_time_s": 2.4,     # Includes pneumatic air-brake actuation lag (~0.4s)
         "brake_efficiency": 0.76,   # Loaded Indian HCV deceleration factor
-        "low_beam_reach_m": 65.0,   # Higher mounting point, slightly longer throw
+        "low_beam_reach_m": 65.0,
         "eye_height_m": 2.10,
     },
     "two_wheeler": {
         "label": "Two-Wheeler",
         "reaction_time_s": 1.8,
-        "brake_efficiency": 0.85,   # Conservative to prevent front-wheel lockup on rural gravel/wet tar
+        "brake_efficiency": 0.85,
         "low_beam_reach_m": 42.0,
         "eye_height_m": 1.35,
     },
 }
 
-# Pavement friction coefficients (IRC:73 wet/dry rural bituminous asphalt)
 WEATHER_FRICTION = {
     "dry": 0.36,
     "light_rain": 0.27,
-    "heavy_rain": 0.22,   # ~45% longer braking distance than dry
-    "dense_fog": 0.28,    # Damp/dew-slick winter asphalt
+    "heavy_rain": 0.22,
+    "dense_fog": 0.28,
 }
 
-# Atmospheric visibility attenuation factor on effective visible range
 WEATHER_VIS_ATTEN = {
     "dry": 1.00,
     "light_rain": 0.80,
@@ -64,23 +64,34 @@ WEATHER_VIS_ATTEN = {
 
 @dataclass
 class SpeedSafetyState:
-    speed_kmh: float
+    speed_kmh: Optional[float]
     vehicle_class: str
     weather: str
     sensor_tier: str
-    glare_index: float             # 0.0 (no glare) -> 1.0 (severe blinding glare)
-    veiling_luminance_cd_m2: float # Holladay-Stiles proxy
-    effective_visibility_m: float  # Live D_vis (m)
-    stopping_distance_m: float     # Live d_stop (m)
-    ohi: float                     # Overdriving-Your-Headlights Index (d_stop / D_vis)
-    safe_speed_kmh: float          # Exact V_safe where OHI == 1.0
-    blind_gap_m: float             # max(0, d_stop - D_vis)
-    risk_level: str                # SAFE | CAUTION | BLIND_OVERSPEED | GLARE_BLACKOUT
-    vision_status: str             # NOMINAL | ASSISTED_GLARE | DEGRADED_BLACKOUT
+    glare_index: float
+    veiling_luminance_cd_m2: float
+    effective_visibility_m: Optional[float]
+    stopping_distance_m: Optional[float]
+    ohi: Optional[float]
+    v_visibility_kmh: Optional[float]
+    v_curve_kmh: Optional[float]
+    posted_speed_limit_kmh: Optional[float]
+    safe_speed_kmh: Optional[float]         # Exact 1-decimal V_advisory = min(V_vis, V_curve, V_posted)
+    hud_advisory_speed_kmh: Optional[int]   # Floored to nearest 5 km/h for driver HUD & voice
+    clamped_by_posted: bool
+    blind_gap_m: Optional[float]
+    risk_level: str                         # SAFE | CAUTION | BLIND_OVERSPEED | GLARE_BLACKOUT | UNASSESSABLE
+    vision_status: str                      # NOMINAL | ASSISTED_GLARE | DEGRADED_BLACKOUT | UNASSESSABLE
+    unassessable_reason: Optional[str]
     advisory_message: str
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def floor_to_5_kmh(speed_kmh: float) -> int:
+    """Conservative driver HUD/voice speed rounding: floor to nearest 5 km/h (minimum 15 km/h)."""
+    return max(15, int(math.floor(speed_kmh / 5.0) * 5))
 
 
 def compute_stopping_distance_m(
@@ -92,7 +103,6 @@ def compute_stopping_distance_m(
     """
     IRC stopping distance equation:
       d_stop = v * t_r + v^2 / (2 * g * (mu_eff + grade))
-    grade_fraction: negative for downhill (e.g. -0.04 for 4% downhill).
     """
     v_ms = max(0.0, speed_kmh) / 3.6
     profile = VEHICLE_PROFILES.get(vehicle_class, VEHICLE_PROFILES["car"])
@@ -102,18 +112,13 @@ def compute_stopping_distance_m(
     return v_ms * t_r + (v_ms * v_ms) / (2.0 * GRAVITY * mu_eff)
 
 
-def compute_safe_speed_kmh(
+def compute_visibility_speed_kmh(
     visible_distance_m: float,
     vehicle_class: VehicleClass = "car",
     weather: WeatherMode = "dry",
     grade_fraction: float = 0.0,
-    curve_radius_m: float | None = None,
 ) -> float:
-    """
-    Analytically solves d_stop(v) = D_vis for v >= 0:
-      (1 / (2*a)) * v^2 + t_r * v - D_vis = 0
-    Also caps by IRC:73 horizontal curve safe speed if curve_radius_m is given.
-    """
+    """Analytically solves d_stop(v) = D_vis for v >= 0."""
     profile = VEHICLE_PROFILES.get(vehicle_class, VEHICLE_PROFILES["car"])
     mu_base = WEATHER_FRICTION.get(weather, 0.36)
     mu_eff = max(0.12, mu_base * profile["brake_efficiency"] + grade_fraction)
@@ -121,17 +126,49 @@ def compute_safe_speed_kmh(
     t_r = profile["reaction_time_s"]
     d = max(5.0, visible_distance_m)
 
-    # Quadratic root: v = a * (-t_r + sqrt(t_r^2 + 2*d/a))
     v_ms = a * (-t_r + math.sqrt(t_r * t_r + (2.0 * d) / a))
-    v_kmh = max(15.0, v_ms * 3.6)
+    return round(min(100.0, max(15.0, v_ms * 3.6)), 1)
 
-    if curve_radius_m is not None and curve_radius_m > 10.0:
-        # IRC:73 curve formula: e + f = V^2 / (127 * R), conservative e=0.05, f=0.15 (dry) or 0.11 (wet)
-        f_lat = 0.15 if weather == "dry" else 0.11
-        v_curve_kmh = math.sqrt(127.0 * curve_radius_m * (0.05 + f_lat))
-        v_kmh = min(v_kmh, v_curve_kmh)
 
-    return round(min(v_kmh, 100.0), 1)
+def compute_curve_speed_kmh(
+    curve_radius_m: Optional[float],
+    weather: WeatherMode = "dry",
+) -> Optional[float]:
+    if curve_radius_m is None or curve_radius_m <= 10.0:
+        return None
+    f_lat = 0.15 if weather == "dry" else 0.11
+    return round(min(100.0, max(15.0, math.sqrt(127.0 * curve_radius_m * (0.05 + f_lat)))), 1)
+
+
+def compute_safe_speed_kmh(
+    visible_distance_m: float,
+    vehicle_class: VehicleClass = "car",
+    weather: WeatherMode = "dry",
+    grade_fraction: float = 0.0,
+    curve_radius_m: Optional[float] = None,
+    posted_speed_limit_kmh: Optional[float] = None,
+) -> tuple[float, float, Optional[float], bool]:
+    """
+    Computes V_advisory = min(V_visibility, V_curve, V_posted), ignoring None.
+    NIVIS never recommends a speed above posted_speed_limit_kmh.
+    Returns: (v_advisory, v_visibility, v_curve, clamped_by_posted)
+    """
+    v_vis = compute_visibility_speed_kmh(visible_distance_m, vehicle_class, weather, grade_fraction)
+    v_curve = compute_curve_speed_kmh(curve_radius_m, weather)
+    candidates = [v_vis]
+    if v_curve is not None:
+        candidates.append(v_curve)
+    if posted_speed_limit_kmh is not None and posted_speed_limit_kmh > 0:
+        candidates.append(float(posted_speed_limit_kmh))
+
+    v_advisory = round(min(candidates), 1)
+    clamped_by_posted = bool(
+        posted_speed_limit_kmh is not None
+        and posted_speed_limit_kmh > 0
+        and v_advisory == round(float(posted_speed_limit_kmh), 1)
+        and v_vis > posted_speed_limit_kmh
+    )
+    return v_advisory, v_vis, v_curve, clamped_by_posted
 
 
 def compute_effective_visibility_m(
@@ -143,18 +180,6 @@ def compute_effective_visibility_m(
     lighting_regime: str = "night_glare",
     oncoming_lamp_type: str = "white_led",
 ) -> tuple[float, float, str]:
-    """
-    Computes live effective visible distance D_vis (meters) and Holladay-Stiles
-    veiling luminance proxy (cd/m^2).
-
-    Physics grounded:
-    - Tier 1 (Bare visible phone): White LED & Halogen glare both collapse contrast
-      via veiling luminance L_v = k * E_glare / theta^2.
-    - Tier 2 (850 nm NIR Bandpass + 12V IR Pod):
-      * White LEDs emit <3% energy at 850 nm -> >92% glare immunity.
-      * Older Halogen bulbs emit ~42% relative IR -> partial glare still occurs!
-      * Heavy rain / dense fog still scatter 850 nm light.
-    """
     profile = VEHICLE_PROFILES.get(vehicle_class, VEHICLE_PROFILES["car"])
     base_reach = profile["low_beam_reach_m"]
     weather_factor = WEATHER_VIS_ATTEN.get(weather, 1.0)
@@ -164,28 +189,26 @@ def compute_effective_visibility_m(
         return round(d_vis, 1), 0.5, "NOMINAL"
 
     g = max(0.0, min(1.0, glare_index))
+    d_vis_visible = base_reach * weather_factor * (1.0 - 0.64 * g)
 
     if sensor_tier == "tier2_nir_850nm":
-        # 850 nm focused IR spotlight reaches ~66m dry for dark cloth/cattle
-        nir_reach = max(base_reach, 66.0)
+        # Low-cost external IP65 12W 850nm pod realistic illumination envelope: 35 to 55 m
+        # Vehicle still retains its legal low-beam headlights, so effective D_vis = max(visible, NIR pod)
+        nir_reach = 55.0
         if oncoming_lamp_type == "white_led":
-            # White LED (GaN+YAG) has negligible 850nm tail (<3%)
             effective_glare = g * 0.06
         elif oncoming_lamp_type == "halogen":
-            # Older tungsten halogen emits ~46% relative 850nm IR
             effective_glare = g * 0.48
         else:
             effective_glare = g * 0.05
         nir_weather = min(1.0, weather_factor * 1.06)
-        d_vis = nir_reach * nir_weather * (1.0 - 0.56 * effective_glare)
+        d_vis_nir = nir_reach * nir_weather * (1.0 - 0.56 * effective_glare)
+        d_vis = max(d_vis_visible, d_vis_nir)
     else:
-        # Tier 1: Bare budget phone visible-light sensor
-        # Veiling glare collapses visible range sharply (from ~58m down to ~20-26m)
         effective_glare = g
-        d_vis = base_reach * weather_factor * (1.0 - 0.64 * effective_glare)
+        d_vis = d_vis_visible
 
     d_vis = max(14.0, min(140.0, d_vis))
-    # Holladay-Stiles veiling luminance proxy (cd/m^2) for a 2.5 deg off-axis rural oncoming beam
     veiling_lv = round(10.0 * (effective_glare ** 1.6) * 4.5, 2)
 
     if d_vis < 24.0 or effective_glare > 0.78:
@@ -199,7 +222,7 @@ def compute_effective_visibility_m(
 
 
 def evaluate_speed_safety(
-    speed_kmh: float,
+    speed_kmh: Optional[float],
     glare_index: float,
     road_contrast: float,
     vehicle_class: VehicleClass = "car",
@@ -208,8 +231,48 @@ def evaluate_speed_safety(
     lighting_regime: str = "night_glare",
     oncoming_lamp_type: str = "white_led",
     grade_fraction: float = 0.0,
-    curve_radius_m: float | None = None,
+    curve_radius_m: Optional[float] = None,
+    posted_speed_limit_kmh: Optional[float] = None,
+    camera_unassessable_reason: Optional[str] = None,
+    live_gps_mode: bool = False,
+    gps_age_s: Optional[float] = None,
+    gps_accuracy_m: Optional[float] = None,
 ) -> SpeedSafetyState:
+    # 1. Fail-Safe UNASSESSABLE Gate (camera occlusion/blur OR stale/inaccurate live GPS)
+    unassessable_reason = camera_unassessable_reason
+    if unassessable_reason is None and live_gps_mode:
+        if speed_kmh is None:
+            unassessable_reason = "GPS speed signal missing"
+        elif gps_age_s is not None and gps_age_s > 3.0:
+            unassessable_reason = f"GPS speed stale ({gps_age_s:.1f}s > 3.0s)"
+        elif gps_accuracy_m is not None and gps_accuracy_m > 25.0:
+            unassessable_reason = f"GPS accuracy poor ({gps_accuracy_m:.0f}m > 25m)"
+
+    if unassessable_reason is not None:
+        return SpeedSafetyState(
+            speed_kmh=round(speed_kmh, 1) if speed_kmh is not None else None,
+            vehicle_class=vehicle_class,
+            weather=weather,
+            sensor_tier=sensor_tier,
+            glare_index=round(glare_index, 3),
+            veiling_luminance_cd_m2=0.0,
+            effective_visibility_m=None,
+            stopping_distance_m=None,
+            ohi=None,
+            v_visibility_kmh=None,
+            v_curve_kmh=compute_curve_speed_kmh(curve_radius_m, weather),
+            posted_speed_limit_kmh=posted_speed_limit_kmh,
+            safe_speed_kmh=None,
+            hud_advisory_speed_kmh=None,
+            clamped_by_posted=False,
+            blind_gap_m=None,
+            risk_level="UNASSESSABLE",
+            vision_status="UNASSESSABLE",
+            unassessable_reason=unassessable_reason,
+            advisory_message=f"UNASSESSABLE: {unassessable_reason}. Drive cautiously and obey posted limits.",
+        )
+
+    assert speed_kmh is not None
     d_vis, lv, vision_status = compute_effective_visibility_m(
         glare_index=glare_index,
         road_contrast=road_contrast,
@@ -220,22 +283,37 @@ def evaluate_speed_safety(
         oncoming_lamp_type=oncoming_lamp_type,
     )
     d_stop = compute_stopping_distance_m(speed_kmh, vehicle_class, weather, grade_fraction)
-    v_safe = compute_safe_speed_kmh(d_vis, vehicle_class, weather, grade_fraction, curve_radius_m)
+    v_advisory, v_vis, v_curve, clamped_by_posted = compute_safe_speed_kmh(
+        visible_distance_m=d_vis,
+        vehicle_class=vehicle_class,
+        weather=weather,
+        grade_fraction=grade_fraction,
+        curve_radius_m=curve_radius_m,
+        posted_speed_limit_kmh=posted_speed_limit_kmh,
+    )
+    hud_speed = floor_to_5_kmh(v_advisory)
     ohi = round(d_stop / max(1.0, d_vis), 2)
     blind_gap = round(max(0.0, d_stop - d_vis), 1)
+    exceeds_posted = posted_speed_limit_kmh is not None and speed_kmh > posted_speed_limit_kmh
 
     if vision_status == "DEGRADED_BLACKOUT" and ohi > 1.0:
         risk_level = "GLARE_BLACKOUT"
-        msg = f"Vision blocked ({d_vis:.0f}m) — slow below {v_safe:.0f} km/h now!"
-    elif ohi > 1.25:
+        msg = f"Vision blocked ({d_vis:.0f} m): slow below {hud_speed} km/h now."
+    elif ohi > 1.15:
         risk_level = "BLIND_OVERSPEED"
-        msg = f"Outdriving visibility by {blind_gap:.0f}m — drop to {v_safe:.0f} km/h"
-    elif ohi > 1.0:
+        msg = f"Outdriving visibility by {blind_gap:.0f} m: slow to {hud_speed} km/h."
+    elif exceeds_posted:
         risk_level = "CAUTION"
-        msg = f"Tight stopping margin — ease to {v_safe:.0f} km/h"
+        msg = f"Visibility unobstructed (OHI {ohi:.2f}x), clamped to posted limit: {hud_speed} km/h."
+    elif ohi > 0.95:
+        risk_level = "CAUTION"
+        msg = f"Tight stopping margin: ease to {hud_speed} km/h."
     else:
         risk_level = "SAFE"
-        msg = f"Stopping distance ({d_stop:.0f}m) within visible range ({d_vis:.0f}m)"
+        if clamped_by_posted:
+            msg = f"Visibility unobstructed (OHI {ohi:.2f}x), advisory clamped to posted limit {hud_speed} km/h."
+        else:
+            msg = f"Stopping distance ({d_stop:.0f} m) within visible range ({d_vis:.0f} m). Advisory: {hud_speed} km/h."
 
     return SpeedSafetyState(
         speed_kmh=round(speed_kmh, 1),
@@ -247,9 +325,78 @@ def evaluate_speed_safety(
         effective_visibility_m=d_vis,
         stopping_distance_m=round(d_stop, 1),
         ohi=ohi,
-        safe_speed_kmh=v_safe,
+        v_visibility_kmh=v_vis,
+        v_curve_kmh=v_curve,
+        posted_speed_limit_kmh=posted_speed_limit_kmh,
+        safe_speed_kmh=v_advisory,
+        hud_advisory_speed_kmh=hud_speed,
+        clamped_by_posted=clamped_by_posted,
         blind_gap_m=blind_gap,
         risk_level=risk_level,
         vision_status=vision_status,
+        unassessable_reason=None,
         advisory_message=msg,
     )
+
+
+class GlareRecoveryAndHysteresis:
+    """
+    Asymmetric human dark-adaptation glare filter + OHI warning hysteresis + voice cooldown.
+      - Fast attack: alpha = 0.65 when glare rises
+      - Slow decay : tau = 2.5 s exponential recovery after oncoming glare passes
+      - Hysteresis : enter warning when OHI > 1.15 sustained >= 1.0 s; clear below OHI < 0.95
+      - Voice gate : 8.0 s minimum cooldown unless OHI jumps by > 0.4
+    """
+
+    def __init__(self, attack_alpha: float = 0.65, decay_tau_s: float = 2.5):
+        self.attack_alpha = attack_alpha
+        self.decay_tau_s = decay_tau_s
+        self.smoothed_glare = 0.0
+        self.warning_active = False
+        self.high_ohi_elapsed_s = 0.0
+        self.last_voice_time_s = -999.0
+        self.last_voice_ohi = 0.0
+
+    def reset(self):
+        self.smoothed_glare = 0.0
+        self.warning_active = False
+        self.high_ohi_elapsed_s = 0.0
+        self.last_voice_time_s = -999.0
+        self.last_voice_ohi = 0.0
+
+    def update_glare(self, raw_glare: float, dt_s: float) -> float:
+        g = max(0.0, min(1.0, raw_glare))
+        if g > self.smoothed_glare:
+            self.smoothed_glare = self.attack_alpha * g + (1.0 - self.attack_alpha) * self.smoothed_glare
+        else:
+            decay = math.exp(-max(0.001, dt_s) / self.decay_tau_s)
+            self.smoothed_glare = self.smoothed_glare * decay + g * (1.0 - decay)
+        return round(self.smoothed_glare, 3)
+
+    def update_hysteresis(self, ohi: Optional[float], dt_s: float, now_s: float) -> tuple[bool, bool]:
+        """Returns (warning_active, should_trigger_voice)."""
+        if ohi is None:
+            self.high_ohi_elapsed_s = 0.0
+            should_voice = (now_s - self.last_voice_time_s) >= 8.0
+            if should_voice:
+                self.last_voice_time_s = now_s
+            return True, should_voice
+
+        if ohi > 1.15:
+            self.high_ohi_elapsed_s += max(0.0, dt_s)
+            if self.high_ohi_elapsed_s >= 1.0:
+                self.warning_active = True
+        elif ohi < 0.95:
+            self.high_ohi_elapsed_s = 0.0
+            self.warning_active = False
+
+        should_voice = False
+        if self.warning_active:
+            elapsed_voice = now_s - self.last_voice_time_s
+            ohi_jump = ohi - self.last_voice_ohi
+            if elapsed_voice >= 8.0 or ohi_jump > 0.4:
+                should_voice = True
+                self.last_voice_time_s = now_s
+                self.last_voice_ohi = ohi
+
+        return self.warning_active, should_voice

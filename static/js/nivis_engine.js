@@ -1,14 +1,13 @@
 /**
- * NIVIS — On-Device Real-Time Pixel Physics & IRC Speed Engine
- * Runs 100% offline inside any ₹6,000 budget Android phone browser (<8 ms/frame).
- *
- * Implements:
- *   1. IRC:73 / IRC:SP:84 Dry & Wet Stopping Sight Distance (Car / Heavy Truck-Bus / 2W)
- *   2. Holladay-Stiles Veiling-Glare Estimation & Mathematical Glare-Veil Subtraction
- *   3. 3-Frame Temporal Night-Sight Stacking (cheap CMOS shot-noise suppression)
- *   4. Wiper-Sweep Rejection & Horizon Pitch Stabilization
- *   5. Dual-Branch Detection (Backlit Eclipse + Freespace Road-Corridor Discontinuity)
- *      + Ego-Motion Optical Looming TTC + Standard Raw RGB Baseline for live split-screen!
+ * NIVIS - On-Device Real-Time Pixel Physics & IRC Speed Engine (480x270)
+ * Strict algorithm parity with engine/vision_physics.py and engine/speed_physics.py:
+ *   1. IRC:73 / SP:84 Braking Physics + V_advisory = min(V_vis, V_curve, V_posted)
+ *      (exact 1-decimal floats internally; conservative floor to nearest 5 km/h on HUD/audio)
+ *   2. Fail-Safe UNASSESSABLE gate (occluded lens, severe blur/defocus, stale/inaccurate GPS)
+ *   3. Asymmetric Human Glare Recovery (fast attack alpha=0.65, slow decay tau=2.5s)
+ *   4. OHI Hysteresis (enter >1.15 sustained 1.0s; clear <0.95) & 8s audio cooldown
+ *   5. Vectorized O(W*H) 1D Horizontal Moving-Average Local-Beam Normalization (~71 px at 480w)
+ *   6. Configurable Horizon Y-Offset (35% to 65%) for real phone/dashcam alignment
  */
 
 const GRAVITY = 9.81;
@@ -33,6 +32,10 @@ const WEATHER_VIS_ATTEN = {
   dense_fog: 0.38,
 };
 
+export function floorTo5Kmh(v) {
+  return Math.max(15, Math.floor(v / 5.0) * 5);
+}
+
 export function evaluateSpeedPhysics({
   speedKmh,
   glareIndex,
@@ -42,74 +45,201 @@ export function evaluateSpeedPhysics({
   sensorTier = "tier1_phone_rgb",
   lightingRegime = "night_glare",
   oncomingLamp = "white_led",
+  curveRadiusM = null,
+  postedSpeedLimitKmh = null,
+  cameraUnassessableReason = null,
+  liveGpsMode = false,
+  gpsAgeS = null,
+  gpsAccuracyM = null,
 }) {
+  // 1. Fail-Safe UNASSESSABLE Gate
+  let unassessableReason = cameraUnassessableReason || null;
+  if (!unassessableReason && liveGpsMode) {
+    if (speedKmh === null || speedKmh === undefined || Number.isNaN(speedKmh)) {
+      unassessableReason = "GPS speed signal missing";
+    } else if (gpsAgeS !== null && gpsAgeS > 3.0) {
+      unassessableReason = `GPS speed stale (${gpsAgeS.toFixed(1)}s > 3.0s)`;
+    } else if (gpsAccuracyM !== null && gpsAccuracyM > 25.0) {
+      unassessableReason = `GPS accuracy poor (${gpsAccuracyM.toFixed(0)}m > 25m)`;
+    }
+  }
+
+  if (unassessableReason) {
+    return {
+      dVis: null,
+      dStop: null,
+      ohi: null,
+      vVisKmh: null,
+      vCurveKmh: null,
+      postedLimitKmh: postedSpeedLimitKmh,
+      vSafeKmh: null,
+      hudAdvisoryKmh: null,
+      clampedByPosted: false,
+      blindGapM: null,
+      veilingLv: 0,
+      visionStatus: "UNASSESSABLE",
+      riskLevel: "UNASSESSABLE",
+      unassessableReason,
+      advisory: `UNASSESSABLE: ${unassessableReason}. Obey posted limits and drive cautiously.`,
+    };
+  }
+
   const prof = VEHICLE_PROFILES[vehicleClass] || VEHICLE_PROFILES.car;
   const muBase = WEATHER_FRICTION[weather] || 0.36;
   const muEff = Math.max(0.12, muBase * prof.brakeEff);
   const wAtten = WEATHER_VIS_ATTEN[weather] || 1.0;
-
   const g = Math.max(0, Math.min(1, glareIndex));
 
   let dVis, effGlare;
+  const dVisVisible = prof.lowBeamM * wAtten * (1.0 - 0.64 * g);
   if (lightingRegime === "daytime") {
     dVis = 140.0 * wAtten;
     effGlare = 0.02;
   } else if (sensorTier === "tier2_nir_850nm") {
-    const nirReach = Math.max(prof.lowBeamM, 66.0);
+    // Low-cost external IP65 12W 850nm pod realistic envelope: 35 to 55 m
+    // Combined with existing legal low beams: D_vis = max(visible, NIR pod)
+    const nirReach = 55.0;
     effGlare = oncomingLamp === "white_led" ? g * 0.06 : oncomingLamp === "halogen" ? g * 0.48 : g * 0.05;
     const nirWeather = Math.min(1.0, wAtten * 1.06);
-    dVis = nirReach * nirWeather * (1.0 - 0.56 * effGlare);
+    const dVisNir = nirReach * nirWeather * (1.0 - 0.56 * effGlare);
+    dVis = Math.max(dVisVisible, dVisNir);
   } else {
     effGlare = g;
-    dVis = prof.lowBeamM * wAtten * (1.0 - 0.64 * effGlare);
+    dVis = dVisVisible;
   }
   dVis = Math.max(14.0, Math.min(140.0, dVis));
 
   const vMs = Math.max(0, speedKmh) / 3.6;
   const dStop = vMs * prof.tr + (vMs * vMs) / (2.0 * GRAVITY * muEff);
   const a = GRAVITY * muEff;
-  const vSafeMs = a * (-prof.tr + Math.sqrt(prof.tr * prof.tr + (2.0 * dVis) / a));
-  const vSafeKmh = Math.min(100, Math.max(15, vSafeMs * 3.6));
+  const vVisMs = a * (-prof.tr + Math.sqrt(prof.tr * prof.tr + (2.0 * dVis) / a));
+  const vVisKmh = Math.min(100, Math.max(15, +(vVisMs * 3.6).toFixed(1)));
 
-  const ohi = dStop / Math.max(1.0, dVis);
-  const blindGapM = Math.max(0, dStop - dVis);
-  const veilingLv = 10.0 * Math.pow(effGlare, 1.6) * 4.5;
+  let vCurveKmh = null;
+  if (curveRadiusM && curveRadiusM > 10) {
+    const fLat = weather === "dry" ? 0.15 : 0.11;
+    vCurveKmh = Math.min(100, Math.max(15, +Math.sqrt(127 * curveRadiusM * (0.05 + fLat)).toFixed(1)));
+  }
+
+  // P0.1: V_advisory = min(V_visibility, V_curve, V_posted)
+  const candidates = [vVisKmh];
+  if (vCurveKmh !== null) candidates.push(vCurveKmh);
+  if (postedSpeedLimitKmh !== null && postedSpeedLimitKmh > 0) candidates.push(postedSpeedLimitKmh);
+  const vSafeKmh = +Math.min(...candidates).toFixed(1);
+  const hudAdvisoryKmh = floorTo5Kmh(vSafeKmh);
+  const clampedByPosted = Boolean(
+    postedSpeedLimitKmh !== null &&
+    postedSpeedLimitKmh > 0 &&
+    vSafeKmh <= postedSpeedLimitKmh &&
+    vVisKmh > postedSpeedLimitKmh
+  );
+
+  const ohi = +(dStop / Math.max(1.0, dVis)).toFixed(2);
+  const blindGapM = +Math.max(0, dStop - dVis).toFixed(1);
+  const veilingLv = +(10.0 * Math.pow(effGlare, 1.6) * 4.5).toFixed(1);
+  const exceedsPosted = postedSpeedLimitKmh !== null && speedKmh > postedSpeedLimitKmh;
 
   let visionStatus = "NOMINAL";
   if (dVis < 24.0 || effGlare > 0.78) visionStatus = "DEGRADED_BLACKOUT";
   else if (effGlare > 0.30) visionStatus = "ASSISTED_GLARE";
 
   let riskLevel = "SAFE";
-  let advisory = `Safe margin: stop ${dStop.toFixed(0)}m within ${dVis.toFixed(0)}m view`;
+  let advisory = `Safe margin: stop ${dStop.toFixed(0)} m within ${dVis.toFixed(0)} m view. Advisory: ${hudAdvisoryKmh} km/h.`;
   if (visionStatus === "DEGRADED_BLACKOUT" && ohi > 1.0) {
     riskLevel = "GLARE_BLACKOUT";
-    advisory = `VISION BLOCKED (${dVis.toFixed(0)}m) — SLOW BELOW ${vSafeKmh.toFixed(0)} KM/H!`;
-  } else if (ohi > 1.25) {
+    advisory = `VISION BLOCKED (${dVis.toFixed(0)} m): slow below ${hudAdvisoryKmh} km/h now.`;
+  } else if (ohi > 1.15) {
     riskLevel = "BLIND_OVERSPEED";
-    advisory = `OUTDRIVING VISIBILITY BY ${blindGapM.toFixed(0)}m — DROP TO ${vSafeKmh.toFixed(0)} KM/H`;
-  } else if (ohi > 1.0) {
+    advisory = `OUTDRIVING VISIBILITY BY ${blindGapM.toFixed(0)} m: slow to ${hudAdvisoryKmh} km/h.`;
+  } else if (exceedsPosted) {
     riskLevel = "CAUTION";
-    advisory = `Tight stopping margin — ease to ${vSafeKmh.toFixed(0)} km/h`;
+    advisory = `Visibility unobstructed (OHI ${ohi.toFixed(2)}x), clamped to posted limit: ${hudAdvisoryKmh} km/h.`;
+  } else if (ohi > 0.95) {
+    riskLevel = "CAUTION";
+    advisory = `Tight stopping margin: ease to ${hudAdvisoryKmh} km/h.`;
+  } else if (clampedByPosted) {
+    advisory = `Visibility unobstructed (OHI ${ohi.toFixed(2)}x), clamped to posted limit ${hudAdvisoryKmh} km/h.`;
   }
 
   return {
     dVis: +dVis.toFixed(1),
     dStop: +dStop.toFixed(1),
-    ohi: +ohi.toFixed(2),
-    vSafeKmh: +vSafeKmh.toFixed(0),
-    blindGapM: +blindGapM.toFixed(1),
-    veilingLv: +veilingLv.toFixed(1),
+    ohi,
+    vVisKmh,
+    vCurveKmh,
+    postedLimitKmh: postedSpeedLimitKmh,
+    vSafeKmh,
+    hudAdvisoryKmh,
+    clampedByPosted,
+    blindGapM,
+    veilingLv,
     visionStatus,
     riskLevel,
+    unassessableReason: null,
     advisory,
   };
 }
 
+export class AlertHysteresisController {
+  constructor() {
+    this.warningActive = false;
+    this.highOhiElapsedS = 0;
+    this.lastAudioMs = -99999;
+    this.lastAudioOhi = 0;
+  }
+
+  reset() {
+    this.warningActive = false;
+    this.highOhiElapsedS = 0;
+    this.lastAudioMs = -99999;
+    this.lastAudioOhi = 0;
+  }
+
+  /**
+   * Enter warning when OHI > 1.15 sustained >= 1.0 s; clear below OHI < 0.95.
+   * Audio cooldown: 8.0 s minimum unless OHI jumps by > 0.4.
+   */
+  update({ ohi, riskLevel, dtS, nowMs, urgentHazard = false }) {
+    if (riskLevel === "UNASSESSABLE") {
+      this.highOhiElapsedS = 0;
+      const fire = nowMs - this.lastAudioMs >= 8000;
+      if (fire) this.lastAudioMs = nowMs;
+      return { warningActive: true, triggerCue: fire ? "glare_unassessable" : null };
+    }
+
+    if (ohi > 1.15) {
+      this.highOhiElapsedS += dtS;
+      if (this.highOhiElapsedS >= 1.0) this.warningActive = true;
+    } else if (ohi < 0.95) {
+      this.highOhiElapsedS = 0;
+      this.warningActive = false;
+    }
+
+    let triggerCue = null;
+    const elapsedMs = nowMs - this.lastAudioMs;
+    const ohiJump = ohi - this.lastAudioOhi;
+
+    if (urgentHazard && (elapsedMs >= 8000 || ohiJump > 0.4)) {
+      triggerCue = "slow_30";
+      this.lastAudioMs = nowMs;
+      this.lastAudioOhi = ohi;
+    } else if (this.warningActive && (elapsedMs >= 8000 || ohiJump > 0.4)) {
+      if (riskLevel === "GLARE_BLACKOUT" || ohi >= 2.6) triggerCue = "slow_30";
+      else if (ohi >= 1.45) triggerCue = "slow_50";
+      else triggerCue = "caution";
+      this.lastAudioMs = nowMs;
+      this.lastAudioOhi = ohi;
+    }
+    return { warningActive: this.warningActive, triggerCue };
+  }
+}
+
 export class OnDeviceNivisProcessor {
-  constructor(width = 320, height = 180) {
+  constructor(width = 480, height = 270) {
     this.w = width;
     this.h = height;
     this.size = width * height;
+    this.scale = width / 320.0;
     this.ring = [new Float32Array(this.size), new Float32Array(this.size), new Float32Array(this.size)];
     this.ringCount = 0;
     this.ringIdx = 0;
@@ -117,6 +247,8 @@ export class OnDeviceNivisProcessor {
     this.hasPrev = false;
     this.stacked = new Float32Array(this.size);
     this.deglared = new Float32Array(this.size);
+    this.rowPrefix = new Float32Array(width + 1);
+    this.smoothedGlare = 0.0;
     this.prevWidthPx = null;
     this.persistCount = 0;
   }
@@ -125,72 +257,139 @@ export class OnDeviceNivisProcessor {
     this.ringCount = 0;
     this.ringIdx = 0;
     this.hasPrev = false;
+    this.smoothedGlare = 0.0;
     this.prevWidthPx = null;
     this.persistCount = 0;
   }
 
-  /**
-   * Processes one RGBA ImageData buffer (320x180) in <8ms and returns BOTH:
-   *  - baseline (Standard Raw RGB detector)
-   *  - eclipse (NIVIS output + enhanced preview ImageData)
-   */
-  processFrame(rgbaData, { sensorTier = "tier1_phone_rgb", weather = "dry", fps = 15 } = {}) {
+  _updateAsymmetricGlare(rawGlare, fps) {
+    const dtS = 1.0 / Math.max(1.0, fps);
+    if (rawGlare > this.smoothedGlare) {
+      this.smoothedGlare = 0.65 * rawGlare + 0.35 * this.smoothedGlare;
+    } else {
+      const decay = Math.exp(-dtS / 2.5);
+      this.smoothedGlare = this.smoothedGlare * decay + rawGlare * (1.0 - decay);
+    }
+    return +this.smoothedGlare.toFixed(3);
+  }
+
+  _checkAssessability(luma, horizonFrac) {
+    const w = this.w, h = this.h;
+    // Fast strided global std (step 4)
+    let sum = 0, sum2 = 0, cnt = 0;
+    for (let y = 0; y < h; y += 4) {
+      const off = y * w;
+      for (let x = 0; x < w; x += 4) {
+        const v = luma[off + x];
+        sum += v;
+        sum2 += v * v;
+        cnt++;
+      }
+    }
+    const mean = sum / Math.max(1, cnt);
+    const frameStd = Math.sqrt(Math.max(0, sum2 / Math.max(1, cnt) - mean * mean));
+
+    // Fast strided 2D Laplacian variance inside road ROI
+    const y0 = Math.floor(h * horizonFrac);
+    const y1 = Math.floor(h * 0.92);
+    const x0 = Math.floor(w * 0.18);
+    const x1 = Math.floor(w * 0.82);
+    let lSum = 0, lSum2 = 0, lCnt = 0;
+    for (let y = y0 + 2; y < y1 - 2; y += 3) {
+      const off = y * w;
+      for (let x = x0 + 2; x < x1 - 2; x += 3) {
+        const lap = luma[off - 2 * w + x] + luma[off + 2 * w + x] + luma[off + x - 2] + luma[off + x + 2] - 4 * luma[off + x];
+        lSum += lap;
+        lSum2 += lap * lap;
+        lCnt++;
+      }
+    }
+    const lMean = lSum / Math.max(1, lCnt);
+    const lapVar = Math.max(0, lSum2 / Math.max(1, lCnt) - lMean * lMean);
+
+    if (frameStd < 3.0) {
+      return { unassessable: true, reason: `Camera lens occluded or saturated (std=${frameStd.toFixed(1)} < 3.0)`, frameStd, lapVar };
+    }
+    if (lapVar < 6.0) {
+      return { unassessable: true, reason: `Severe motion blur or defocus (Laplacian var=${lapVar.toFixed(1)} < 6.0)`, frameStd, lapVar };
+    }
+    return { unassessable: false, reason: null, frameStd: +frameStd.toFixed(1), lapVar: +lapVar.toFixed(1) };
+  }
+
+  processFrame(rgbaData, { sensorTier = "tier1_phone_rgb", weather = "dry", fps = 15, horizonFrac = 0.43 } = {}) {
     const t0 = performance.now();
-    const w = this.w;
-    const h = this.h;
+    const w = this.w, h = this.h;
+    const hf = Math.max(0.35, Math.min(0.65, horizonFrac));
     const curr = new Float32Array(this.size);
 
     for (let i = 0, p = 0; i < this.size; i++, p += 4) {
       curr[i] = 0.299 * rgbaData[p] + 0.587 * rgbaData[p + 1] + 0.114 * rgbaData[p + 2];
     }
 
-    // 1. Wiper sweep detection
+    // 0. Fail-Safe UNASSESSABLE Gate
+    const assess = this._checkAssessability(curr, hf);
+    if (assess.unassessable) {
+      this.prevLuma.set(curr);
+      this.hasPrev = true;
+      return {
+        glareIndex: +this.smoothedGlare.toFixed(3),
+        rawGlareIndex: 0,
+        roadContrast: 0,
+        pitchShift: 0,
+        wiperRejected: false,
+        unassessable: true,
+        unassessableReason: assess.reason,
+        laplacianVar: assess.lapVar,
+        frameStd: assess.frameStd,
+        processingMs: +(performance.now() - t0).toFixed(2),
+        baseline: { detected: false, bbox: null, confidence: 0, distanceM: null },
+        nivis: { detected: false, bbox: null, confidence: 0, distanceM: null, ttcSec: null, modeUsed: "UNASSESSABLE", wiperRejected: false },
+        enhancedLuma: curr,
+      };
+    }
+
+    // 1. Wiper sweep detection (strided)
     let wiperRejected = false;
     if (this.hasPrev) {
-      let colsHit = 0;
-      let areaHit = 0;
-      for (let x = 0; x < w; x += 2) {
+      let colsHit = 0, areaHit = 0;
+      const step = 3;
+      const nCols = Math.floor(w / step);
+      const nRows = Math.floor((h - 24) / step);
+      for (let x = 0; x < w; x += step) {
         let colDropped = false;
-        for (let y = 10; y < h - 10; y += 2) {
-          if (curr[y * w + x] - this.prevLuma[y * w + x] < -32) {
+        for (let y = 12; y < h - 12; y += step) {
+          if (curr[y * w + x] - this.prevLuma[y * w + x] < -26) {
             areaHit++;
             colDropped = true;
           }
         }
         if (colDropped) colsHit++;
       }
-      const colFrac = colsHit / (w / 2);
-      const areaFrac = areaHit / ((w / 2) * ((h - 20) / 2));
-      if (colFrac > 0.48 && areaFrac > 0.035 && areaFrac < 0.48) {
+      if (colsHit / nCols > 0.45 && areaHit / (nCols * nRows) > 0.025 && areaHit / (nCols * nRows) < 0.45) {
         wiperRejected = true;
       }
     }
 
-    // 2. Horizon-locked vertical pitch stabilization (fast 1D vertical profile)
+    // 2. Horizon-locked vertical pitch stabilization
     let pitchShift = 0;
+    const maxShift = Math.max(6, Math.round(7 * this.scale));
     if (this.hasPrev && !wiperRejected) {
-      const y0 = Math.floor(h * 0.28);
-      const y1 = Math.floor(h * 0.55);
+      const y0 = Math.floor(h * 0.28), y1 = Math.floor(h * 0.56);
       const n = y1 - y0;
-      const pc = new Float32Array(n);
-      const pp = new Float32Array(n);
+      const pc = new Float32Array(n), pp = new Float32Array(n);
       let mc = 0, mp = 0;
       for (let r = 0; r < n; r++) {
         let sc = 0, sp = 0;
-        const rowOff = (y0 + r) * w;
-        for (let x = Math.floor(w * 0.2); x < Math.floor(w * 0.8); x += 4) {
-          sc += curr[rowOff + x];
-          sp += this.prevLuma[rowOff + x];
+        const off = (y0 + r) * w;
+        for (let x = Math.floor(w * 0.2); x < Math.floor(w * 0.8); x += 6) {
+          sc += curr[off + x];
+          sp += this.prevLuma[off + x];
         }
-        pc[r] = sc;
-        pp[r] = sp;
-        mc += sc;
-        mp += sp;
+        pc[r] = sc; pp[r] = sp; mc += sc; mp += sp;
       }
-      mc /= n;
-      mp /= n;
+      mc /= n; mp /= n;
       let bestScore = -1e18;
-      for (let s = -6; s <= 6; s++) {
+      for (let s = -maxShift; s <= maxShift; s++) {
         let dot = 0, cnt = 0;
         for (let r = 0; r < n; r++) {
           const rp = r - s;
@@ -200,125 +399,142 @@ export class OnDeviceNivisProcessor {
           }
         }
         const sc = dot / Math.max(1, cnt);
-        if (sc > bestScore) {
-          bestScore = sc;
-          pitchShift = s;
-        }
+        if (sc > bestScore) { bestScore = sc; pitchShift = s; }
       }
     }
 
-    // Store stabilized frame in 3-frame ring buffer
+    // 3. 3-Frame Temporal Night-Sight Stacking
     const slot = this.ring[this.ringIdx];
     for (let y = 0; y < h; y++) {
       const srcY = Math.max(0, Math.min(h - 1, y + pitchShift));
-      const dstOff = y * w;
-      const srcOff = srcY * w;
-      for (let x = 0; x < w; x++) slot[dstOff + x] = curr[srcOff + x];
+      slot.set(curr.subarray(srcY * w, (srcY + 1) * w), y * w);
     }
     if (!wiperRejected) {
       this.ringIdx = (this.ringIdx + 1) % 3;
       this.ringCount = Math.min(3, this.ringCount + 1);
     }
 
-    // 3. 3-Frame Temporal Night-Sight Stacking
     const stacked = this.stacked;
     const denom = Math.max(1, this.ringCount);
-    for (let i = 0; i < this.size; i++) {
-      let s = 0;
-      for (let k = 0; k < denom; k++) s += this.ring[k][i];
-      stacked[i] = s / denom;
+    if (denom === 1) {
+      stacked.set(this.ring[0]);
+    } else if (denom === 2) {
+      const r0 = this.ring[0], r1 = this.ring[1];
+      for (let i = 0; i < this.size; i++) stacked[i] = 0.5 * (r0[i] + r1[i]);
+    } else {
+      const r0 = this.ring[0], r1 = this.ring[1], r2 = this.ring[2];
+      for (let i = 0; i < this.size; i++) stacked[i] = (r0[i] + r1[i] + r2[i]) * 0.3333333;
     }
 
     this.prevLuma.set(curr);
     this.hasPrev = true;
 
-    // 4. Glare index & Veiling Luminance Subtraction
+    // 4. Glare Index + Asymmetric Human Recovery + Radial Veiling-Glare Subtraction
     let satCount = 0, brightCount = 0, bandTotal = 0;
     let glareSumX = 0, glareSumY = 0, glareW = 0;
-    const gy0 = Math.floor(h * 0.24), gy1 = Math.floor(h * 0.72);
-    for (let y = gy0; y < gy1; y += 2) {
+    const gy0 = Math.floor(h * 0.25), gy1 = Math.floor(h * 0.72);
+    for (let y = gy0; y < gy1; y += 3) {
       const off = y * w;
-      for (let x = 0; x < w; x += 2) {
+      for (let x = 0; x < w; x += 3) {
         const v = stacked[off + x];
         bandTotal++;
-        if (v > 225) {
+        if (v > 224) {
           satCount++;
           glareSumX += x * v;
           glareSumY += y * v;
           glareW += v;
         }
-        if (v > 175) brightCount++;
+        if (v > 170) brightCount++;
       }
     }
-    const glareIndex = Math.min(1.0, (satCount / bandTotal) * 9.5 + (brightCount / bandTotal) * 1.45);
-    const hlX = glareW > 0 ? glareSumX / glareW : w * 0.36;
-    const hlY = glareW > 0 ? glareSumY / glareW : h * 0.46;
 
-    // Compute road contrast + subtract radial veiling glare halo
-    const ry0 = Math.floor(h * 0.44), ry1 = Math.floor(h * 0.90);
-    const rx0 = Math.floor(w * 0.22), rx1 = Math.floor(w * 0.78);
-    let minV = 255, maxV = 0;
-    const veilStrength = sensorTier === "tier1_phone_rgb" ? glareIndex * 108.0 : glareIndex * 38.0;
+    // Road median & daytime check
+    let roadSum = 0, roadCnt = 0, minV = 255, maxV = 0;
+    const ry0 = Math.floor(h * hf), ry1 = Math.floor(h * 0.94);
+    for (let y = Math.floor(h * 0.55); y < Math.floor(h * 0.90); y += 4) {
+      const off = y * w;
+      for (let x = Math.floor(w * 0.35); x < Math.floor(w * 0.72); x += 4) {
+        const v = stacked[off + x];
+        roadSum += v;
+        roadCnt++;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+    }
+    const roadMean = roadSum / Math.max(1, roadCnt);
+    const satFrac = satCount / Math.max(1, bandTotal);
+    const isDay = roadMean > 78.0 && satFrac < 0.005;
+    const rawGlare = isDay ? 0.0 : Math.min(1.0, satFrac * 9.5 + (brightCount / Math.max(1, bandTotal)) * 1.45);
+    const glareIndex = this._updateAsymmetricGlare(rawGlare, fps);
+
+    const hlX = glareW > 0 ? glareSumX / glareW : w * 0.36;
+    const hlY = glareW > 0 ? glareSumY / glareW : h * (hf + 0.05);
+    const veilStrength = sensorTier === "tier1_phone_rgb" ? rawGlare * 108.0 : rawGlare * 38.0;
     const invTwoSig2 = 1.0 / (2.0 * Math.pow(h * 0.24, 2));
 
-    for (let y = 0; y < h; y++) {
-      const off = y * w;
-      const dy2 = (y - hlY) * (y - hlY);
-      for (let x = 0; x < w; x++) {
-        const v = stacked[off + x];
-        let clean = v;
-        if (veilStrength > 4.0) {
-          const dx = x - hlX;
-          const veil = veilStrength * Math.exp(-(dx * dx + dy2) * invTwoSig2);
-          clean = Math.max(0, v - 0.80 * veil);
-        }
-        this.deglared[off + x] = clean;
-        if (y >= ry0 && y < ry1 && x >= rx0 && x < rx1) {
-          if (clean < minV) minV = clean;
-          if (clean > maxV) maxV = clean;
+    if (veilStrength > 4.0) {
+      // Fast separable Gaussian veil subtraction (expX * expY) -> <1.5ms at 480x270!
+      const expX = new Float32Array(w);
+      for (let x = 0; x < w; x++) expX[x] = Math.exp(-((x - hlX) * (x - hlX)) * invTwoSig2);
+      for (let y = 0; y < h; y++) {
+        const off = y * w;
+        const yGain = 0.85 * veilStrength * Math.exp(-((y - hlY) * (y - hlY)) * invTwoSig2);
+        for (let x = 0; x < w; x++) {
+          const v = stacked[off + x] - yGain * expX[x];
+          this.deglared[off + x] = v > 0 ? v : 0;
         }
       }
+    } else {
+      this.deglared.set(stacked);
     }
-    const roadContrast = Math.min(1.0, Math.max(0.0, (maxV - minV) / 145.0));
 
-    // 5A. Standard Raw RGB Baseline Detection (single-frame gradient, fails in glare/black)
-    const baseline = this._detectBaseline(curr, glareIndex, ry0, ry1, rx0, rx1);
+    const roadContrast = Math.min(1.0, Math.max(0.0, (maxV - minV) / 140.0));
 
-    // 5B. NIVIS Detection (Freespace Discontinuity + Backlit Eclipse + Looming)
+    // 5A. Standard Raw RGB Baseline
+    const baseline = this._detectBaseline(curr, rawGlare, isDay, hf);
+
+    // 5B. NIVIS Detector with exact 1D Horizontal Moving-Average Local-Beam Parity!
     let nivis;
     if (wiperRejected) {
-      nivis = {
-        detected: false, bbox: null, confidence: 0, distanceM: null, ttcSec: null,
-        modeUsed: "WIPER_MASKED", wiperRejected: true
-      };
+      nivis = { detected: false, bbox: null, confidence: 0, distanceM: null, ttcSec: null, modeUsed: "WIPER_MASKED", wiperRejected: true };
     } else {
-      nivis = this._detectNivis(this.deglared, stacked, glareIndex, sensorTier, weather, fps, ry0, ry1, rx0, rx1);
+      nivis = this._detectNivis1DParity(this.deglared, stacked, glareIndex, isDay, sensorTier, weather, fps, hf);
     }
 
-    const processingMs = +(performance.now() - t0).toFixed(2);
     return {
-      glareIndex: +glareIndex.toFixed(3),
+      glareIndex,
+      rawGlareIndex: +rawGlare.toFixed(3),
       roadContrast: +roadContrast.toFixed(3),
       pitchShift,
       wiperRejected,
-      processingMs,
+      unassessable: false,
+      unassessableReason: null,
+      laplacianVar: assess.lapVar,
+      frameStd: assess.frameStd,
+      processingMs: +(performance.now() - t0).toFixed(2),
       baseline,
       nivis,
       enhancedLuma: this.deglared,
     };
   }
 
-  _detectBaseline(luma, glareIndex, y0, y1, x0, x1) {
-    const w = this.w;
-    const thresh = 25.0 + 30.0 * glareIndex;
-    const minBright = 26.0 + 20.0 * glareIndex;
-    let count = 0, minX = x1, maxX = x0, minY = y1, maxY = y0, sumGrad = 0;
+  _detectBaseline(luma, glareIndex, isDay, horizonFrac) {
+    const w = this.w, h = this.h, sc = this.scale;
+    const hy = h * horizonFrac;
+    const vx = w * 0.50;
+    const y0 = Math.floor(hy), y1 = Math.floor(h * 0.94);
+    const thresh = isDay ? 20.0 : (24.0 + 36.0 * glareIndex);
+    const minBright = isDay ? 10.0 : (26.0 + 24.0 * glareIndex);
 
+    let count = 0, minX = w, maxX = 0, minY = h, maxY = 0, sumGrad = 0;
     for (let y = y0 + 1; y < y1 - 1; y += 2) {
+      const prog = Math.max(0, Math.min(1, (y - hy) / Math.max(1, h - hy)));
+      const lx = Math.max(1, Math.floor(vx - w * (0.04 + 0.12 * prog)));
+      const rx = Math.min(w - 2, Math.floor(vx + w * (0.09 + 0.30 * prog)));
       const off = y * w;
-      for (let x = x0 + 1; x < x1 - 1; x += 2) {
+      for (let x = lx; x <= rx; x += 2) {
         const v = luma[off + x];
-        if (v >= 205 || v <= minBright) continue;
+        if (v >= 195 || v <= minBright) continue;
         const g = Math.abs(v - luma[off + x - 1]) + Math.abs(v - luma[off - w + x]);
         if (g > thresh) {
           count++;
@@ -332,74 +548,86 @@ export class OnDeviceNivisProcessor {
     }
     const bw = maxX - minX + 2;
     const bh = maxY - minY + 2;
-    const score = count > 8 ? (sumGrad / count) * Math.sqrt(count * 4) : 0;
-    if (score > 195 && bw >= 6 && bh >= 7 && bw < (x1 - x0) * 0.72) {
-      const distM = +Math.max(6, Math.min(90, 920 / Math.max(8, bh))).toFixed(1);
-      return {
-        detected: true,
-        bbox: { x: minX, y: minY, w: bw, h: bh },
-        confidence: +Math.min(0.95, score / 420).toFixed(2),
-        distanceM: distM,
-      };
+    const score = count > 8 ? (sumGrad / count) * Math.sqrt((count * 4) / (sc * sc)) : 0;
+    const minSc = isDay ? 135 : 185;
+    if (score >= minSc && bw >= 5 * sc && bh >= 6 * sc && bw < w * 0.42) {
+      const distM = +Math.max(6, Math.min(90, (920 * sc) / Math.max(7 * sc, bh))).toFixed(1);
+      return { detected: true, bbox: { x: minX, y: minY, w: bw, h: bh }, confidence: +Math.min(0.95, score / 360).toFixed(2), distanceM: distM };
     }
     return { detected: false, bbox: null, confidence: 0, distanceM: null };
   }
 
-  _detectNivis(deglared, stacked, glareIndex, sensorTier, weather, fps, y0, y1, x0, x1) {
-    const w = this.w;
-    const rw = x1 - x0;
-    const rh = y1 - y0;
+  /**
+   * Exact O(W*H) 1D Horizontal Moving-Average Local-Beam Normalization (width = ~47 px * scale).
+   * Eliminates own-headlight-cone false positives on empty pitch-black rural roads!
+   */
+  _detectNivis1DParity(deglared, stacked, glareIndex, isDay, sensorTier, weather, fps, horizonFrac) {
+    const w = this.w, h = this.h, sc = this.scale;
+    const hy = h * horizonFrac;
+    const vx = w * 0.50;
+    const y0 = Math.floor(hy), y1 = Math.floor(h * 0.94);
+    const halfWin = Math.max(15, Math.round(23 * sc)); // Total 1D window ~47 px at 320w, ~71 px at 480w
 
     let modeUsed = "NIGHT_STACK_FREESPACE";
-    if (sensorTier === "tier2_nir_850nm") modeUsed = "NIR_850NM_SPECTRAL";
-    else if (weather === "heavy_rain" && glareIndex > 0.75) modeUsed = "DEGRADED_RAIN_GLARE";
-    else if (glareIndex > 0.22) modeUsed = "GLARE_VEIL_ECLIPSE";
+    let thresh = weather === "heavy_rain" ? 16.0 : 10.5;
+    if (isDay) {
+      modeUsed = "DAYTIME_CORRIDOR";
+      thresh = 16.0;
+    } else if (sensorTier === "tier2_nir_850nm") {
+      modeUsed = "NIR_850NM_SPECTRAL";
+      thresh = weather === "heavy_rain" ? 17.0 : 11.5;
+    } else if (weather === "heavy_rain" && glareIndex > 0.72) {
+      modeUsed = "DEGRADED_RAIN_GLARE";
+      thresh = 17.5;
+    } else if (glareIndex > 0.18) {
+      modeUsed = "GLARE_VEIL_ECLIPSE";
+      thresh = 11.0;
+    }
 
-    const thresh =
-      sensorTier === "tier2_nir_850nm"
-        ? (weather === "heavy_rain" ? 21 : 15)
-        : glareIndex > 0.22
-          ? (weather === "heavy_rain" ? 22 : 14.5)
-          : (weather === "heavy_rain" ? 18 : 11);
-
-    // Divide road corridor into 8x6 spatial grid cells to find strongest coherent obstacle cluster
-    const gxN = 10, gyN = 6;
+    const gxN = 12, gyN = 7;
+    const rxMin = Math.floor(vx - w * 0.16), rxMax = Math.floor(vx + w * 0.39);
+    const rw = Math.max(1, rxMax - rxMin), rh = Math.max(1, y1 - y0);
     const cellW = rw / gxN, cellH = rh / gyN;
     const cellScore = new Float32Array(gxN * gyN);
     const cellCount = new Int32Array(gxN * gyN);
-    const cellBounds = Array.from({ length: gxN * gyN }, () => [999, 999, 0, 0]);
+    const cellBounds = Array.from({ length: gxN * gyN }, () => [9999, 9999, 0, 0]);
+    const prefix = this.rowPrefix;
 
     for (let y = y0; y < y1; y += 2) {
       const off = y * w;
-      // Estimate horizontal road row median via fast trimmed mean across corridor
-      let rowSum = 0, rowCnt = 0;
-      for (let x = x0; x < x1; x += 4) {
-        const rv = deglared[off + x];
-        if (stacked[off + x] < 210) {
-          rowSum += rv;
-          rowCnt++;
-        }
-      }
-      const rowBg = rowCnt > 0 ? rowSum / rowCnt : 20;
-      const gy = Math.min(gyN - 1, Math.floor((y - y0) / cellH));
+      const prog = Math.max(0, Math.min(1, (y - hy) / Math.max(1, h - hy)));
+      const lx = Math.max(0, Math.floor(vx - w * (0.04 + 0.12 * prog)));
+      const rx = Math.min(w - 1, Math.floor(vx + w * (0.09 + 0.30 * prog)));
+      const pStart = Math.max(0, lx - halfWin);
+      const pEnd = Math.min(w - 1, rx + halfWin);
 
-      for (let x = x0; x < x1; x += 2) {
-        if (stacked[off + x] > 215) continue;
+      // Build 1D row prefix sum strictly over needed band -> O(lane width)
+      prefix[pStart] = 0;
+      for (let x = pStart; x <= pEnd; x++) {
+        prefix[x + 1] = prefix[x] + deglared[off + x];
+      }
+
+      const gy = Math.min(gyN - 1, Math.floor((y - y0) / cellH));
+      for (let x = lx; x <= rx; x += 2) {
+        if (stacked[off + x] >= 195) continue;
+        const wL = Math.max(pStart, x - halfWin);
+        const wR = Math.min(pEnd, x + halfWin);
+        const localBg = (prefix[wR + 1] - prefix[wL]) / (wR - wL + 1);
         const v = deglared[off + x];
+
         let anom = 0;
-        if (sensorTier === "tier2_nir_850nm") {
-          anom = Math.max(0, v - rowBg);
-        } else if (glareIndex > 0.22) {
-          // Backlit dark silhouette OR freespace luminance break
-          const neg = Math.max(0, rowBg - v) * 1.3;
-          const pos = Math.abs(v - rowBg) * 0.85;
-          anom = Math.max(neg, pos);
+        if (isDay) {
+          anom = Math.abs(v - localBg);
+        } else if (sensorTier === "tier2_nir_850nm") {
+          anom = Math.max(0, v - localBg);
+        } else if (glareIndex > 0.18) {
+          anom = Math.max(Math.max(0, localBg - v) * 1.35, Math.max(0, v - localBg) * 0.85);
         } else {
-          anom = Math.abs(v - rowBg);
+          anom = Math.abs(v - localBg);
         }
 
         if (anom > thresh) {
-          const gx = Math.min(gxN - 1, Math.floor((x - x0) / cellW));
+          const gx = Math.max(0, Math.min(gxN - 1, Math.floor((x - rxMin) / cellW)));
           const ci = gy * gxN + gx;
           cellScore[ci] += anom;
           cellCount[ci]++;
@@ -412,7 +640,6 @@ export class OnDeviceNivisProcessor {
       }
     }
 
-    // Merge peak cell + 8-connected neighbors into tight obstacle bounding box
     let bestCi = -1, bestVal = 0;
     for (let i = 0; i < gxN * gyN; i++) {
       if (cellCount[i] >= 3 && cellScore[i] > bestVal) {
@@ -424,7 +651,7 @@ export class OnDeviceNivisProcessor {
     if (bestCi >= 0) {
       const peakGy = Math.floor(bestCi / gxN);
       const peakGx = bestCi % gxN;
-      let bx0 = 999, by0 = 999, bx1 = 0, by1 = 0, totalCnt = 0, totalScore = 0;
+      let bx0 = 9999, by0 = 9999, bx1 = 0, by1 = 0, totalCnt = 0, totalScore = 0;
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) {
           const nx = peakGx + dx, ny = peakGy + dy;
@@ -444,14 +671,14 @@ export class OnDeviceNivisProcessor {
 
       const bw = bx1 - bx0 + 3;
       const bh = by1 - by0 + 3;
-      const strength = (totalScore / Math.max(1, totalCnt)) * Math.sqrt(totalCnt * 4);
-      const minStrength = weather === "heavy_rain" ? 135 : 95;
+      const strength = (totalScore / Math.max(1, totalCnt)) * Math.sqrt((totalCnt * 4) / (sc * sc));
+      const minStrength = weather === "heavy_rain" ? 132 : 90;
 
-      if (strength >= minStrength && bw >= 5 && bh >= 6 && bw < rw * 0.72) {
+      if (strength >= minStrength && bw >= 5 * sc && bh >= 6 * sc && bw < w * 0.38) {
         this.persistCount++;
-        const distM = +Math.max(6, Math.min(92, 920 / Math.max(7, bh))).toFixed(1);
+        const distM = +Math.max(6, Math.min(95, (920 * sc) / Math.max(7 * sc, bh))).toFixed(1);
         let ttcSec = null;
-        if (this.prevWidthPx !== null && bw > this.prevWidthPx + 0.25) {
+        if (this.prevWidthPx !== null && bw > this.prevWidthPx + 0.25 * sc) {
           const dwDt = (bw - this.prevWidthPx) * fps;
           ttcSec = +Math.max(0.4, Math.min(12.0, bw / dwDt)).toFixed(1);
         }
@@ -474,132 +701,122 @@ export class OnDeviceNivisProcessor {
 
     this.persistCount = Math.max(0, this.persistCount - 1);
     if (this.persistCount === 0) this.prevWidthPx = null;
-    return {
-      detected: false, bbox: null, confidence: 0, distanceM: null, ttcSec: null,
-      modeUsed, wiperRejected: false
-    };
+    return { detected: false, bbox: null, confidence: 0, distanceM: null, ttcSec: null, modeUsed, wiperRejected: false };
   }
 }
 
 /**
- * Renders live animated physics-calibrated rural Indian highway frames onto a canvas
- * so reviewers can test all 5 hard conditions in 1 click without needing external MP4s,
- * while the exact same OnDeviceNivisProcessor runs on real camera & uploaded MP4s!
+ * Controlled Synthetic Physics Scene Renderer (480x270) for deterministic browser testing.
  */
-export function drawSimulatedRuralFrame(ctx, w, h, { scenario, distanceM, frameIdx, sensorTier }) {
+export function drawSimulatedRuralFrame(ctx, w, h, { scenario, distanceM, frameIdx, sensorTier, horizonFrac = 0.42 }) {
   const isNir = sensorTier === "tier2_nir_850nm";
   const isDay = scenario === "daytime_rural_village";
   const isRain = scenario === "heavy_rain_wipers_glare";
   const hasLedGlare = scenario === "led_glare_backlit_cattle" || isRain;
   const hasHalogen = scenario === "halogen_glare_bumpy_road";
+  const sc = w / 320.0;
 
-  const pitch = hasHalogen ? Math.round(5 * Math.sin(frameIdx * 0.45)) : 0;
-  const horizonY = Math.round(h * 0.42) + pitch;
+  const pitch = hasHalogen ? Math.round(5 * sc * Math.sin(frameIdx * 0.45)) : 0;
+  const horizonY = Math.round(h * horizonFrac) + pitch;
   const vanishX = w * 0.50;
 
-  // Sky & shoulders
   ctx.fillStyle = isDay ? "#8fa8c2" : (isNir ? "#091010" : "#05070b");
   ctx.fillRect(0, 0, w, h);
 
-  // Rural road trapezoid
+  // Road trapezoid
   ctx.beginPath();
-  ctx.moveTo(vanishX - w * 0.04, horizonY);
-  ctx.lineTo(vanishX + w * 0.04, horizonY);
+  ctx.moveTo(vanishX - w * 0.045, horizonY);
+  ctx.lineTo(vanishX + w * 0.045, horizonY);
   ctx.lineTo(w * 0.96, h);
   ctx.lineTo(w * 0.04, h);
   ctx.closePath();
 
   const roadGrad = ctx.createLinearGradient(0, horizonY, 0, h);
   if (isDay) {
-    roadGrad.addColorStop(0, "#4c545e");
-    roadGrad.addColorStop(1, "#6b7280");
+    roadGrad.addColorStop(0, "#646d78");
+    roadGrad.addColorStop(1, "#79838f");
   } else if (isNir) {
-    roadGrad.addColorStop(0, "#0b1412");
-    roadGrad.addColorStop(0.5, "#1f322c");
-    roadGrad.addColorStop(1, "#39524a");
+    roadGrad.addColorStop(0, "#080f0d");
+    roadGrad.addColorStop(0.55, "#15241f");
+    roadGrad.addColorStop(1, "#2d433c");
   } else {
-    roadGrad.addColorStop(0, "#07090e");
-    roadGrad.addColorStop(0.5, "#1a1f29");
-    roadGrad.addColorStop(1, "#2f3642");
+    roadGrad.addColorStop(0, "#06080c");
+    roadGrad.addColorStop(0.55, "#141820");
+    roadGrad.addColorStop(1, "#2b323e");
   }
   ctx.fillStyle = roadGrad;
   ctx.fill();
 
-  // Subtle faded center dashed lane line (scrolling with vehicle speed)
-  ctx.strokeStyle = isDay ? "rgba(255,255,255,0.55)" : (isNir ? "rgba(180,230,210,0.28)" : "rgba(210,215,220,0.22)");
-  ctx.lineWidth = 2;
-  ctx.setLineDash([8, 12]);
-  ctx.lineDashOffset = -(frameIdx * 4) % 20;
+  ctx.strokeStyle = isDay ? "rgba(255,255,255,0.55)" : (isNir ? "rgba(180,230,210,0.25)" : "rgba(210,215,220,0.20)");
+  ctx.lineWidth = Math.max(1.5, 2 * sc);
+  ctx.setLineDash([10 * sc, 14 * sc]);
+  ctx.lineDashOffset = -(frameIdx * 5 * sc) % (24 * sc);
   ctx.beginPath();
   ctx.moveTo(vanishX, horizonY + 4);
   ctx.lineTo(vanishX, h);
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // Oncoming glare source (6000K White LED vs Older Halogen)
   let glareStr = 0;
-  if (hasLedGlare) glareStr = isNir ? 0.05 : 0.94;
+  if (hasLedGlare) glareStr = isNir ? 0.04 : 0.94;
   else if (hasHalogen) glareStr = isNir ? 0.46 : 0.88;
 
-  const hlX = vanishX - w * 0.13;
+  const hlX = vanishX - w * 0.14;
   const hlY = horizonY + h * 0.05;
 
   if (glareStr > 0.02) {
-    // Auto-exposure darkening of dark road on visible phone
     if (!isNir && glareStr > 0.65) {
       ctx.fillStyle = "rgba(0,0,0,0.34)";
       ctx.fillRect(0, 0, w, h);
     }
-    // Forward road reflection strip from oncoming headlights
-    const refl = ctx.createRadialGradient(vanishX - 4, horizonY + h * 0.22, 4, vanishX - 4, horizonY + h * 0.22, w * 0.28);
+    const refl = ctx.createRadialGradient(vanishX + w * 0.02, horizonY + h * 0.22, 4, vanishX + w * 0.02, horizonY + h * 0.22, w * 0.26);
     const tint = hasHalogen ? "255,222,165" : "220,238,255";
-    refl.addColorStop(0, `rgba(${tint},${(0.45 * glareStr).toFixed(2)})`);
+    refl.addColorStop(0, `rgba(${tint},${(0.42 * glareStr).toFixed(2)})`);
     refl.addColorStop(1, "rgba(0,0,0,0)");
     ctx.fillStyle = refl;
     ctx.fillRect(0, horizonY, w, h - horizonY);
 
-    // Wide veiling glare bloom
-    const bloom = ctx.createRadialGradient(hlX, hlY, 3, hlX, hlY, h * (isRain ? 0.56 : 0.44));
+    const bloom = ctx.createRadialGradient(hlX, hlY, 3, hlX, hlY, h * (isRain ? 0.54 : 0.42));
     bloom.addColorStop(0, `rgba(255,255,255,${Math.min(1, glareStr).toFixed(2)})`);
-    bloom.addColorStop(0.25, `rgba(${tint},${(0.68 * glareStr).toFixed(2)})`);
-    bloom.addColorStop(0.65, `rgba(${tint},${(0.22 * glareStr).toFixed(2)})`);
+    bloom.addColorStop(0.25, `rgba(${tint},${(0.66 * glareStr).toFixed(2)})`);
+    bloom.addColorStop(0.65, `rgba(${tint},${(0.20 * glareStr).toFixed(2)})`);
     bloom.addColorStop(1, "rgba(0,0,0,0)");
     ctx.fillStyle = bloom;
     ctx.fillRect(0, 0, w, h);
 
-    // Dual headlight cores
     ctx.fillStyle = `rgba(255,255,255,${Math.min(1, glareStr * 1.1).toFixed(2)})`;
     ctx.beginPath();
-    ctx.arc(hlX - 7, hlY, 4.2, 0, Math.PI * 2);
-    ctx.arc(hlX + 7, hlY, 4.2, 0, Math.PI * 2);
+    ctx.arc(hlX - 6 * sc, hlY, 4.2 * sc, 0, Math.PI * 2);
+    ctx.arc(hlX + 6 * sc, hlY, 4.2 * sc, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  // Unlit Indian Rural Obstacle at exact pinhole distanceM
-  const objH = Math.max(5, Math.round(920 / Math.max(10, distanceM)));
+  // Unlit obstacle at exact pinhole scale
+  const objH = Math.max(6, Math.round((920 * sc) / Math.max(10, distanceM)));
   const objW =
     scenario === "pitch_black_parked_tractor"
       ? Math.round(objH * 1.25)
       : scenario === "led_glare_backlit_cattle"
         ? Math.round(objH * 1.15)
-        : Math.max(5, Math.round(objH * 0.55));
+        : Math.max(6, Math.round(objH * 0.60));
 
-  const yBottom = Math.round(horizonY + (h - horizonY) * Math.min(0.95, 11.5 / Math.pow(Math.max(12, distanceM), 0.72)));
+  const progObj = Math.min(0.94, Math.pow(10.0 / Math.max(10.0, distanceM), 1.0 / 1.15));
+  const yBottom = Math.round(horizonY + (h - horizonY) * progObj);
   const yTop = yBottom - objH;
-  const cx = Math.round(vanishX + w * 0.04);
+  const cx = Math.round(vanishX + w * 0.055);
 
   let rho = 0.05;
   if (scenario === "pitch_black_black_clothes") rho = isNir ? 0.58 : 0.035;
-  else if (scenario === "led_glare_backlit_cattle") rho = isNir ? 0.55 : 0.05;
-  else if (scenario === "pitch_black_parked_tractor") rho = isNir ? 0.44 : 0.16;
-  else if (isDay) rho = 0.28;
-  else rho = isNir ? 0.50 : 0.09;
+  else if (scenario === "led_glare_backlit_cattle") rho = isNir ? 0.55 : 0.045;
+  else if (scenario === "pitch_black_parked_tractor") rho = isNir ? 0.44 : 0.22;
+  else if (isDay) rho = 0.25;
+  else rho = isNir ? 0.50 : 0.08;
 
-  const ownIllum = (isNir ? 165 : 115) * Math.min(1, Math.pow(26 / Math.max(14, distanceM), 1.6)) * (isRain ? 0.62 : 1.0);
-  const shade = isDay ? 54 : Math.min(220, Math.round(5 + ownIllum * rho + (glareStr > 0.1 ? 26 * glareStr : 0)));
+  const reach = isNir ? 48.0 : 27.0;
+  const ownIllum = (isNir ? 220 : 170) * Math.min(1, Math.pow(reach / Math.max(12, distanceM), 1.75)) * (isRain ? 0.56 : 1.0);
+  const shade = isDay ? 44 : Math.min(220, Math.round(5 + ownIllum * rho + (glareStr > 0.1 ? 26 * glareStr : 0)));
   ctx.fillStyle = isNir ? `rgb(${Math.round(shade * 0.85)},${shade},${Math.round(shade * 0.92)})` : `rgb(${shade},${shade},${shade})`;
 
-  // Silhouette shape (buffalo / tractor / pedestrian)
   if (scenario === "led_glare_backlit_cattle") {
     ctx.fillRect(cx - objW / 2, yTop + objH * 0.18, objW, objH * 0.58);
     ctx.fillRect(cx - objW * 0.42, yTop + objH * 0.72, objW * 0.16, objH * 0.28);
@@ -612,7 +829,6 @@ export function drawSimulatedRuralFrame(ctx, w, h, { scenario, distanceM, frameI
     ctx.fillRect(cx - objW * 0.46, yTop + objH * 0.74, objW * 0.24, objH * 0.26);
     ctx.fillRect(cx + objW * 0.22, yTop + objH * 0.74, objW * 0.24, objH * 0.26);
   } else {
-    // Pedestrian silhouette
     ctx.beginPath();
     ctx.arc(cx, yTop + objH * 0.14, objH * 0.13, 0, Math.PI * 2);
     ctx.fill();
@@ -621,21 +837,20 @@ export function drawSimulatedRuralFrame(ctx, w, h, { scenario, distanceM, frameI
     ctx.fillRect(cx + objW * 0.08, yTop + objH * 0.68, objW * 0.30, objH * 0.32);
   }
 
-  // Heavy rain streaks + periodic windshield wiper sweep
   if (isRain) {
     ctx.strokeStyle = `rgba(210,225,255,${(0.24 + 0.16 * glareStr).toFixed(2)})`;
     ctx.lineWidth = 1;
-    for (let i = 0; i < 65; i++) {
-      const rx = ((i * 53 + frameIdx * 19) % w);
-      const ry = ((i * 37 + frameIdx * 29) % h);
+    for (let i = 0; i < 80; i++) {
+      const rx = ((i * 67 + frameIdx * 23) % w);
+      const ry = ((i * 41 + frameIdx * 31) % h);
       ctx.beginPath();
       ctx.moveTo(rx, ry);
-      ctx.lineTo(rx + 3, ry + 10);
+      ctx.lineTo(rx + 4, ry + 13);
       ctx.stroke();
     }
     if (frameIdx % 22 === 11) {
       ctx.strokeStyle = "#06080c";
-      ctx.lineWidth = 10;
+      ctx.lineWidth = 14;
       ctx.beginPath();
       ctx.moveTo(w * 0.12, h * 0.82);
       ctx.lineTo(w * 0.88, h * 0.30);

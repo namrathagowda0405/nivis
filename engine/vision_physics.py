@@ -1,14 +1,15 @@
 """
 NIVIS Lightweight Vision & Physics Engine (Vectorized NumPy + SciPy).
 
-Runs in <4 ms/frame on CPU (~250 FPS) and <8 ms/frame on ₹6,000 budget Android phones:
-  1. Wiper-Sweep Rejection Filter (rejects fast full-width dark blade sweeps)
-  2. Horizon-Locked Vertical Pitch Stabilization (cancels rural pothole shake)
-  3. Vectorized 4x-Downsampled Radial Veiling-Glare Estimation & Subtraction
+Designed for strict parity with static/js/nivis_engine.js:
+  1. Fail-Safe UNASSESSABLE Gate (occluded/covered lens variance + Laplacian blur/defocus)
+  2. Wiper-Sweep Rejection Filter (rejects fast full-width dark blade sweeps)
+  3. Horizon-Locked Vertical Pitch Stabilization (cancels rural pothole shake)
   4. 3-Frame Temporal Night-Sight Stacking (reduces CMOS noise by ~sqrt(3))
-  5. Local-Beam-Normalized Freespace Discontinuity + Backlit Eclipse Silhouette
-     (removes own smooth headlight cone bias so zero headlight false positives occur!)
-  6. Ego-Motion Optical Looming TTC = w / (dw/dt)
+  5. Asymmetric Human Glare Recovery Filter (fast attack alpha=0.65, slow decay tau=2.5s)
+  6. 4x-Downsampled Radial Veiling-Glare Estimation & Subtraction
+  7. Resolution-Scaled 1D Local-Beam Normalization (width ~47 px at 320w, 71 px at 480w)
+  8. Configurable Horizon Y-Offset (35% to 65%) Ego-Lane Anomaly/Eclipse Detector + Looming TTC
 """
 
 from __future__ import annotations
@@ -30,8 +31,13 @@ class FrameDetection:
     mode_used: str
     wiper_rejected: bool
     glare_index: float
+    raw_glare_index: float
     road_contrast: float
     pitch_shift_px: int
+    unassessable: bool
+    unassessable_reason: Optional[str]
+    laplacian_var: float
+    frame_std: float
     processing_ms: float
 
     def to_dict(self) -> dict:
@@ -48,14 +54,45 @@ def to_luminance(rgb: np.ndarray) -> np.ndarray:
     )
 
 
-def build_ego_lane_mask(h: int, w: int) -> np.ndarray:
+def build_ego_lane_mask(h: int, w: int, horizon_frac: float = 0.43) -> np.ndarray:
+    hy_f = max(0.35, min(0.65, horizon_frac))
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    hy = h * 0.43
+    hy = h * hy_f
     vx = w * 0.50
     prog = np.clip((yy - hy) / max(1.0, h - hy), 0.0, 1.0)
     left_edge = vx - w * (0.04 + 0.12 * prog)
     right_edge = vx + w * (0.09 + 0.30 * prog)
     return (yy >= hy) & (yy <= h * 0.94) & (xx >= left_edge) & (xx <= right_edge)
+
+
+def check_frame_assessability(luma: np.ndarray, horizon_frac: float = 0.43) -> tuple[bool, Optional[str], float, float]:
+    """
+    Fail-Safe UNASSESSABLE Gate:
+      - Covered / occluded lens: global luma std < 3.0
+      - Severe motion blur / defocus: 2D Laplacian variance in road ROI < 6.0
+    Returns (is_unassessable, reason, frame_std, lap_var).
+    """
+    h, w = luma.shape
+    frame_std = float(np.std(luma))
+    y0 = int(h * max(0.35, min(0.65, horizon_frac)))
+    roi = luma[y0:int(h * 0.92), int(w * 0.18):int(w * 0.82)]
+
+    # Fast 4-neighbor discrete Laplacian on strided ROI (<0.3ms)
+    r = roi[::2, ::2]
+    if r.shape[0] >= 3 and r.shape[1] >= 3:
+        lap = (
+            r[:-2, 1:-1] + r[2:, 1:-1] + r[1:-1, :-2] + r[1:-1, 2:]
+            - 4.0 * r[1:-1, 1:-1]
+        )
+        lap_var = float(np.var(lap))
+    else:
+        lap_var = 0.0
+
+    if frame_std < 3.0:
+        return True, f"Camera lens occluded or saturated (std={frame_std:.2f} < 3.0)", round(frame_std, 2), round(lap_var, 2)
+    if lap_var < 6.0:
+        return True, f"Severe motion blur or defocus (Laplacian var={lap_var:.2f} < 6.0)", round(frame_std, 2), round(lap_var, 2)
+    return False, None, round(frame_std, 2), round(lap_var, 2)
 
 
 def detect_wiper_sweep(curr_luma: np.ndarray, prev_luma: Optional[np.ndarray]) -> bool:
@@ -105,7 +142,7 @@ def shift_vertical(img: np.ndarray, shift_px: int) -> np.ndarray:
 
 
 def estimate_glare_and_veil_fast(luma: np.ndarray) -> tuple[float, np.ndarray, float, bool]:
-    """Ultra-fast (<0.8ms) box-filtered veiling luminance + glare index + daytime check."""
+    """Fast (<0.8ms) box-filtered veiling luminance + raw glare index + daytime check."""
     h, w = luma.shape
     band = luma[int(h * 0.25):int(h * 0.72), :]
     sat_frac = float(np.mean(band > 224.0))
@@ -116,10 +153,10 @@ def estimate_glare_and_veil_fast(luma: np.ndarray) -> tuple[float, np.ndarray, f
     is_daytime = road_median > 78.0 and sat_frac < 0.005
     glare_index = 0.0 if is_daytime else min(1.0, (sat_frac * 9.5) + (bright_frac * 1.45))
 
-    # Fast 2-pass box filter approximates wide radial Gaussian veil in <0.5ms
     excess = np.clip(luma - max(road_median + 32.0, 128.0), 0.0, 255.0)
     small = excess[::4, ::4]
-    veil_small = uniform_filter(uniform_filter(small, size=9), size=9)
+    k_box = max(7, int(round(9 * (w / 320.0))) | 1)
+    veil_small = uniform_filter(uniform_filter(small, size=k_box), size=k_box)
     veil = np.repeat(np.repeat(veil_small, 4, axis=0), 4, axis=1)[:h, :w]
 
     p10, p90 = np.percentile(road_patch, [10, 90])
@@ -127,107 +164,150 @@ def estimate_glare_and_veil_fast(luma: np.ndarray) -> tuple[float, np.ndarray, f
     return glare_index, veil.astype(np.float32), road_contrast, is_daytime
 
 
-def standard_baseline_detect(luma: np.ndarray) -> FrameDetection:
+def standard_baseline_detect(luma: np.ndarray, horizon_frac: float = 0.43) -> FrameDetection:
     """
     Standard Raw Single-Frame Visible RGB Baseline (no glare subtraction,
     no temporal stacking, no wiper rejection).
     """
     t0 = time.perf_counter()
     h, w = luma.shape
+    scale = w / 320.0
+    unass, reason, f_std, lap_v = check_frame_assessability(luma, horizon_frac)
     glare_idx, _, road_contrast, is_day = estimate_glare_and_veil_fast(luma)
-    lane_mask = build_ego_lane_mask(h, w)
+    lane_mask = build_ego_lane_mask(h, w, horizon_frac)
 
     gx = np.abs(np.diff(luma, axis=1, prepend=luma[:, :1]))
     gy = np.abs(np.diff(luma, axis=0, prepend=luma[:1, :]))
     grad = gx + gy
 
-    # High glare raises auto-exposure noise floor & washes out single-frame gradients
     thresh = 20.0 if is_day else (24.0 + 36.0 * glare_idx)
     min_bright = 10.0 if is_day else (26.0 + 24.0 * glare_idx)
     mask = lane_mask & (grad > thresh) & (luma < 195.0) & (luma > min_bright)
 
     labeled, n_comp = label(mask)
     best_box, best_score = None, 0.0
+    min_px = int(16 * scale * scale)
     for cid in range(1, n_comp + 1):
         ys, xs = np.where(labeled == cid)
-        if len(ys) < 16:
+        if len(ys) < min_px:
             continue
         x0, x1 = int(xs.min()), int(xs.max())
         y0, y1 = int(ys.min()), int(ys.max())
         bw, bh = x1 - x0 + 1, y1 - y0 + 1
-        if bw < 5 or bh < 6 or bw > w * 0.42:
+        if bw < int(5 * scale) or bh < int(6 * scale) or bw > w * 0.42:
             continue
-        score = float(np.mean(grad[y0:y1 + 1, x0:x1 + 1])) * math.sqrt(len(ys))
+        score = float(np.mean(grad[y0:y1 + 1, x0:x1 + 1])) * math.sqrt(len(ys) / (scale * scale))
         if score > best_score:
             best_score, best_box = score, (x0, y0, bw, bh)
 
     dt_ms = (time.perf_counter() - t0) * 1000.0
     min_sc = 135.0 if is_day else 185.0
-    if best_box is not None and best_score >= min_sc:
+    if not unass and best_box is not None and best_score >= min_sc:
         _, _, _, bh = best_box
-        dist_m = round(max(6.0, min(90.0, 920.0 / max(7.0, bh))), 1)
+        dist_m = round(max(6.0, min(90.0, (920.0 * scale) / max(7.0 * scale, bh))), 1)
         return FrameDetection(
             detected=True, bbox=best_box,
             confidence=round(min(0.95, best_score / 360.0), 2),
             estimated_distance_m=dist_m, ttc_seconds=None,
             mode_used="RAW_RGB_BASELINE", wiper_rejected=False,
-            glare_index=round(glare_idx, 3), road_contrast=round(road_contrast, 3),
-            pitch_shift_px=0, processing_ms=round(dt_ms, 2),
+            glare_index=round(glare_idx, 3), raw_glare_index=round(glare_idx, 3),
+            road_contrast=round(road_contrast, 3), pitch_shift_px=0,
+            unassessable=False, unassessable_reason=None,
+            laplacian_var=lap_v, frame_std=f_std, processing_ms=round(dt_ms, 2),
         )
     return FrameDetection(
         detected=False, bbox=None, confidence=0.0, estimated_distance_m=None,
-        ttc_seconds=None, mode_used="RAW_RGB_BASELINE", wiper_rejected=False,
-        glare_index=round(glare_idx, 3), road_contrast=round(road_contrast, 3),
-        pitch_shift_px=0, processing_ms=round(dt_ms, 2),
+        ttc_seconds=None, mode_used="UNASSESSABLE" if unass else "RAW_RGB_BASELINE",
+        wiper_rejected=False, glare_index=round(glare_idx, 3), raw_glare_index=round(glare_idx, 3),
+        road_contrast=round(road_contrast, 3), pitch_shift_px=0,
+        unassessable=unass, unassessable_reason=reason,
+        laplacian_var=lap_v, frame_std=f_std, processing_ms=round(dt_ms, 2),
     )
 
 
 class NivisVisionEngine:
-    def __init__(self, fps: float = 15.0):
+    def __init__(self, fps: float = 15.0, horizon_frac: float = 0.43):
         self.fps = fps
+        self.horizon_frac = horizon_frac
         self.frame_buffer: list[np.ndarray] = []
         self.prev_luma: Optional[np.ndarray] = None
         self.prev_width_px: Optional[float] = None
         self.persist_count: int = 0
+        self.smoothed_glare: float = 0.0
         self._cached_lane_mask: Optional[np.ndarray] = None
-        self._cached_shape: Optional[tuple[int, int]] = None
+        self._cached_key: Optional[tuple[int, int, float]] = None
 
     def reset(self):
         self.frame_buffer.clear()
         self.prev_luma = None
         self.prev_width_px = None
         self.persist_count = 0
+        self.smoothed_glare = 0.0
 
-    def _lane_mask(self, h: int, w: int) -> np.ndarray:
-        if self._cached_shape != (h, w):
-            self._cached_lane_mask = build_ego_lane_mask(h, w)
-            self._cached_shape = (h, w)
+    def _lane_mask(self, h: int, w: int, horizon_frac: float) -> np.ndarray:
+        key = (h, w, round(horizon_frac, 3))
+        if self._cached_key != key:
+            self._cached_lane_mask = build_ego_lane_mask(h, w, horizon_frac)
+            self._cached_key = key
         return self._cached_lane_mask
+
+    def _update_asymmetric_glare(self, raw_glare: float) -> float:
+        dt_s = 1.0 / max(1.0, self.fps)
+        if raw_glare > self.smoothed_glare:
+            self.smoothed_glare = 0.65 * raw_glare + 0.35 * self.smoothed_glare
+        else:
+            decay = math.exp(-dt_s / 2.5)
+            self.smoothed_glare = self.smoothed_glare * decay + raw_glare * (1.0 - decay)
+        return round(self.smoothed_glare, 3)
 
     def process_frame(
         self,
         frame: np.ndarray,
         sensor_tier: str = "tier1_phone_rgb",
         weather: str = "dry",
-    ) -> FrameDetection:
+        horizon_frac: Optional[float] = None,
+        return_deglared: bool = False,
+    ) -> FrameDetection | tuple[FrameDetection, np.ndarray]:
         t0 = time.perf_counter()
         luma = to_luminance(frame)
         h, w = luma.shape
-        lane_mask = self._lane_mask(h, w)
+        scale = w / 320.0
+        hf = self.horizon_frac if horizon_frac is None else max(0.35, min(0.65, horizon_frac))
+        lane_mask = self._lane_mask(h, w, hf)
+
+        # 0. Fail-Safe UNASSESSABLE Gate (occluded lens or severe blur/defocus)
+        unass, unass_reason, f_std, lap_v = check_frame_assessability(luma, hf)
+        if unass:
+            self.prev_luma = luma.copy()
+            det = FrameDetection(
+                detected=False, bbox=None, confidence=0.0, estimated_distance_m=None,
+                ttc_seconds=None, mode_used="UNASSESSABLE", wiper_rejected=False,
+                glare_index=round(self.smoothed_glare, 3), raw_glare_index=0.0,
+                road_contrast=0.0, pitch_shift_px=0,
+                unassessable=True, unassessable_reason=unass_reason,
+                laplacian_var=lap_v, frame_std=f_std,
+                processing_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+            return (det, luma) if return_deglared else det
 
         # 1. Wiper-sweep rejection
         if detect_wiper_sweep(luma, self.prev_luma):
             self.prev_luma = luma.copy()
-            glare_idx, _, contrast, _ = estimate_glare_and_veil_fast(luma)
-            return FrameDetection(
+            raw_g, _, contrast, _ = estimate_glare_and_veil_fast(luma)
+            sm_g = self._update_asymmetric_glare(raw_g)
+            det = FrameDetection(
                 detected=False, bbox=None, confidence=0.0, estimated_distance_m=None,
                 ttc_seconds=None, mode_used="WIPER_MASKED", wiper_rejected=True,
-                glare_index=round(glare_idx, 3), road_contrast=round(contrast, 3),
-                pitch_shift_px=0, processing_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                glare_index=sm_g, raw_glare_index=round(raw_g, 3),
+                road_contrast=round(contrast, 3), pitch_shift_px=0,
+                unassessable=False, unassessable_reason=None,
+                laplacian_var=lap_v, frame_std=f_std,
+                processing_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
+            return (det, luma) if return_deglared else det
 
         # 2. Horizon-locked vertical pitch stabilization
-        pitch_shift = estimate_pitch_shift_px(luma, self.prev_luma)
+        pitch_shift = estimate_pitch_shift_px(luma, self.prev_luma, max_shift=max(6, int(7 * scale)))
         stab = shift_vertical(luma, pitch_shift)
 
         # 3. 3-Frame Temporal Night-Sight Stacking
@@ -237,15 +317,15 @@ class NivisVisionEngine:
         stacked = np.mean(self.frame_buffer, axis=0).astype(np.float32)
         self.prev_luma = luma.copy()
 
-        # 4. Fast Glare Veil Subtraction
-        glare_idx, veil, road_contrast, is_day = estimate_glare_and_veil_fast(stacked)
+        # 4. Fast Glare Veil Subtraction + Asymmetric Human Glare Recovery
+        raw_glare, veil, road_contrast, is_day = estimate_glare_and_veil_fast(stacked)
+        glare_idx = self._update_asymmetric_glare(raw_glare)
         alpha = 0.85 if sensor_tier == "tier1_phone_rgb" else 0.45
         deglared = np.clip(stacked - alpha * veil, 0.0, 255.0)
 
-        # 5. Vectorized Wide Local Horizontal Background (cancels smooth own-headlight cone!)
-        # Comparing against a 45-px horizontal smooth background leaves own headlight cone ~0
-        # while compact obstacles (5-40 px wide) pop cleanly!
-        local_bg = uniform_filter1d(deglared, size=47, axis=1)
+        # 5. Resolution-Scaled 1D Horizontal Local-Beam Normalization (~47 px at 320w)
+        bg_width = max(31, int(round(47 * scale)) | 1)
+        local_bg = uniform_filter1d(deglared, size=bg_width, axis=1)
 
         if is_day:
             mode_used = "DAYTIME_CORRIDOR"
@@ -253,7 +333,6 @@ class NivisVisionEngine:
             thresh = 16.0
         elif sensor_tier == "tier2_nir_850nm":
             mode_used = "NIR_850NM_SPECTRAL"
-            # In 850nm NIR: black cotton / cattle / tractors reflect brighter than asphalt
             anomaly = np.clip(deglared - local_bg, 0.0, 255.0)
             thresh = 11.5 if weather != "heavy_rain" else 17.0
         elif weather == "heavy_rain" and glare_idx > 0.72:
@@ -264,36 +343,33 @@ class NivisVisionEngine:
             thresh = 17.5
         elif glare_idx > 0.18:
             mode_used = "GLARE_VEIL_ECLIPSE"
-            # Dual Branch: Backlit dark silhouette cutting across glare reflection + freespace break
             neg = np.clip(local_bg - deglared, 0.0, 255.0) * 1.35
             pos = np.clip(deglared - local_bg, 0.0, 255.0) * 0.85
             anomaly = np.maximum(neg, pos)
             thresh = 11.0
         else:
             mode_used = "NIGHT_STACK_FREESPACE"
-            # Pitch-black empty road: stacked Night-Sight freespace anomaly
-            # Suppress faint dark noise floor (<4 luma) so true photon limits are respected honestly!
             anomaly = np.abs(deglared - local_bg)
             thresh = 10.5 if weather != "heavy_rain" else 16.0
 
-        # Strictly inside ego drivable asphalt lane & away from direct saturated headlight bulbs
         mask = lane_mask & (anomaly > thresh) & (stacked < 195.0)
         labeled, n_comp = label(mask)
 
         best_box, best_score = None, 0.0
+        min_px = int(16 * scale * scale)
         for cid in range(1, n_comp + 1):
             ys, xs = np.where(labeled == cid)
-            if len(ys) < 16:
+            if len(ys) < min_px:
                 continue
             x0, x1 = int(xs.min()), int(xs.max())
             y0, y1 = int(ys.min()), int(ys.max())
             bw, bh = x1 - x0 + 1, y1 - y0 + 1
-            if bw < 5 or bh < 6 or bw > w * 0.38:
+            if bw < int(5 * scale) or bh < int(6 * scale) or bw > w * 0.38:
                 continue
             fill = len(ys) / max(1.0, bw * bh)
             if fill < 0.30:
                 continue
-            score = float(np.mean(anomaly[y0:y1 + 1, x0:x1 + 1])) * math.sqrt(len(ys))
+            score = float(np.mean(anomaly[y0:y1 + 1, x0:x1 + 1])) * math.sqrt(len(ys) / (scale * scale))
             if score > best_score:
                 best_score, best_box = score, (x0, y0, bw, bh)
 
@@ -303,31 +379,37 @@ class NivisVisionEngine:
         if best_box is not None and best_score >= min_score:
             self.persist_count += 1
             _, _, bw, bh = best_box
-            dist_m = round(max(6.0, min(95.0, 920.0 / max(7.0, bh))), 1)
+            dist_m = round(max(6.0, min(95.0, (920.0 * scale) / max(7.0 * scale, bh))), 1)
             ttc = None
-            if self.prev_width_px is not None and bw > self.prev_width_px + 0.25:
+            if self.prev_width_px is not None and bw > self.prev_width_px + 0.25 * scale:
                 dw_dt = (bw - self.prev_width_px) * self.fps
                 ttc = round(max(0.4, min(12.0, bw / dw_dt)), 2)
             self.prev_width_px = 0.65 * bw + 0.35 * (self.prev_width_px or bw)
 
             needed = 2 if weather == "heavy_rain" else 1
             if self.persist_count >= needed:
-                return FrameDetection(
+                det = FrameDetection(
                     detected=True, bbox=best_box,
                     confidence=round(min(0.97, best_score / 260.0), 2),
                     estimated_distance_m=dist_m, ttc_seconds=ttc,
                     mode_used=mode_used, wiper_rejected=False,
-                    glare_index=round(glare_idx, 3), road_contrast=round(road_contrast, 3),
-                    pitch_shift_px=pitch_shift, processing_ms=round(dt_ms, 2),
+                    glare_index=glare_idx, raw_glare_index=round(raw_glare, 3),
+                    road_contrast=round(road_contrast, 3), pitch_shift_px=pitch_shift,
+                    unassessable=False, unassessable_reason=None,
+                    laplacian_var=lap_v, frame_std=f_std, processing_ms=round(dt_ms, 2),
                 )
+                return (det, deglared) if return_deglared else det
         else:
             self.persist_count = max(0, self.persist_count - 1)
             if self.persist_count == 0:
                 self.prev_width_px = None
 
-        return FrameDetection(
+        det = FrameDetection(
             detected=False, bbox=None, confidence=0.0, estimated_distance_m=None,
             ttc_seconds=None, mode_used=mode_used, wiper_rejected=False,
-            glare_index=round(glare_idx, 3), road_contrast=round(road_contrast, 3),
-            pitch_shift_px=pitch_shift, processing_ms=round(dt_ms, 2),
+            glare_index=glare_idx, raw_glare_index=round(raw_glare, 3),
+            road_contrast=round(road_contrast, 3), pitch_shift_px=pitch_shift,
+            unassessable=False, unassessable_reason=None,
+            laplacian_var=lap_v, frame_std=f_std, processing_ms=round(dt_ms, 2),
         )
+        return (det, deglared) if return_deglared else det

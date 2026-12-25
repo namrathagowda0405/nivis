@@ -1,5 +1,5 @@
 """
-NIVIS — Local Zero-Dependency Server & Offline Mobile PWA Host.
+NIVIS - Local Zero-Dependency Server & Offline Mobile PWA Host.
 
 Run with a single command:
     python app.py
@@ -105,7 +105,7 @@ class NivisHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/physics":
             res = evaluate_speed_safety(
-                speed_kmh=float(data.get("speed_kmh", 78.0)),
+                speed_kmh=float(data["speed_kmh"]) if data.get("speed_kmh") is not None else None,
                 glare_index=float(data.get("glare_index", 0.6)),
                 road_contrast=float(data.get("road_contrast", 0.5)),
                 vehicle_class=data.get("vehicle_class", "car"),
@@ -115,6 +115,11 @@ class NivisHandler(SimpleHTTPRequestHandler):
                 oncoming_lamp_type=data.get("oncoming_lamp_type", "white_led"),
                 grade_fraction=float(data.get("grade_fraction", 0.0)),
                 curve_radius_m=data.get("curve_radius_m"),
+                posted_speed_limit_kmh=float(data["posted_speed_limit_kmh"]) if data.get("posted_speed_limit_kmh") is not None else None,
+                camera_unassessable_reason=data.get("camera_unassessable_reason"),
+                live_gps_mode=bool(data.get("live_gps_mode", False)),
+                gps_age_s=float(data["gps_age_s"]) if data.get("gps_age_s") is not None else None,
+                gps_accuracy_m=float(data["gps_accuracy_m"]) if data.get("gps_accuracy_m") is not None else None,
             )
             return self._send_json(res.to_dict())
 

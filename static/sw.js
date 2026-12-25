@@ -1,4 +1,4 @@
-const CACHE_NAME = "nivis-v1-offline";
+const CACHE_NAME = "nivis-v2-airplane-offline";
 const ASSETS = [
   "/",
   "/index.html",
@@ -6,7 +6,11 @@ const ASSETS = [
   "/icon.svg",
   "/css/styles.css",
   "/js/nivis_engine.js",
-  "/js/app_ui.js"
+  "/js/app_ui.js",
+  "/audio/caution.wav",
+  "/audio/slow_50.wav",
+  "/audio/slow_30.wav",
+  "/audio/glare_unassessable.wav"
 ];
 
 self.addEventListener("install", (event) => {

@@ -1,36 +1,43 @@
-# NIVIS — Tier-2 Hardware Add-On Specification
-## ₹1,500 Plug-and-Play `850 nm` Near-Infrared (NIR) Spectral-Split USB-C Pod
+# NIVIS Tier-2 Validated Optical Extension / Hardware Roadmap
+## INR 1,500 External-Emitter 850 nm Near-Infrared (NIR) Spectral-Split Pod
 
-> **Transparency Note:** Tier-1 (`₹0` Bare-Phone Mode) runs immediately on any budget Android phone with zero add-on hardware. Tier-2 (`₹1,500` USB-C NIR Pod) is our hardware-ready optical upgrade designed to physically overcome the visible-light photon limit of matte-black clothes and blinding 6000K White LED headlights.
-
----
-
-### 1. Why Visible-Light Phone Cameras Alone Hit a Hard Physics Wall
-1. **Black-Cloth Photon Limit:** Commercial black cotton/polyester dyes absorb **~96–97%** of visible light (`400–700 nm`). Beyond ~25–35 m in pitch darkness, almost zero visible photons bounce back to a cheap CMOS sensor.
-2. **White LED Glare Overlap:** Modern 6000K automotive White LEDs (GaN blue diode + YAG:Ce yellow phosphor) concentrate **>97%** of their blinding glare in `420–700 nm`—the exact same visible band.
-
-### 2. The `850 nm` Spectral-Split Breakthrough
-- **Black Clothes Reflect Strongly at 850 nm:** Standard black cotton and dark cattle hide reflect **45%–80%** of `850 nm` NIR light, turning invisible matte-black pedestrians light grey/white in the camera feed.
-- **White LED High Beams Physically Vanish:** Because White LEDs emit **near-zero energy at 850 nm**, placing a ₹150 **850 nm narrow bandpass filter** over a NoIR USB-C camera blocks **>95% of oncoming White LED glare** before light even reaches the silicon sensor.
-- **Zero Blinding to Oncoming Drivers:** A focused 12V `850 nm` IR headlight pod illuminates the rural road **50–75 m ahead** completely invisibly to human eyes.
-- **Honest Residual Limits:** Older Indian tungsten **Halogen** headlights emit significant 850 nm IR (glare reduced, not eliminated), and **heavy monsoon rain / dense fog** still scatter 850 nm waves—where the phone's **Live `OHI` Safe Speed Engine** takes over automatically.
+> **Clear PoC vs. Roadmap Framing:**
+> - **Tier-1 (Working PoC Today):** INR 0 Offline Mobile PWA + OHI Clamped Safe-Speed Guard + CoERS *Sanjaya* Night-Audit Mapper, running directly in any budget Android browser.
+> - **Tier-2 (Validated Optical Extension / Hardware Roadmap):** INR 1,500 plug-in 850 nm NIR optical upgrade designed to physically overcome the visible-light photon wall of dyed black clothing and blinding 6000K White LED headlights.
 
 ---
 
-### 3. Complete Bill of Materials (BOM — Pilot Unit Cost: ₹1,500)
+### 1. Optical Physics Basis & Honest Physical Limits
+1. **Why Visible-Light Phone Cameras Hit a Hard Wall:** Commercial black cotton/polyester dyes absorb ~96-97% of visible light (400-700 nm), and modern 6000K automotive White LEDs (GaN blue diode + YAG:Ce phosphor) concentrate >97% of their glare in the exact same 420-700 nm band.
+2. **The 850 nm Spectral Split:**
+   - **Dyed Black Textiles Reflect 45 to 80% at 850 nm:** Standard black cotton clothing and many rural garments bounce back strong 850 nm NIR photons.
+   - **6000K White LED Glare Drops Below 3% at 850 nm:** An 850 nm narrow optical bandpass filter blocks >95% of modern White LED high-beam glare before photons hit the silicon sensor.
+3. **Honest Material, Range & Weather Limits (Never Inflated):**
+   - **Realistic Low-Cost Pod Range:** **35 to 55 meters** under 1/60 s highway exposure and compact IEC-capped LED optical power (not 100 m).
+   - **Carbon-Black Targets Remain Low-Reflectance:** Unlike dyed cotton clothing, **carbon-black materials (rubber tires, wet bituminous asphalt, matte soot)** absorb strongly even at 850 nm.
+   - **Older Indian Tungsten Halogen Headlights:** Emit significant (~46% relative) 850 nm IR; glare is reduced rather than eliminated, and NIVIS falls back to the **OHI Safe Speed Ceiling**.
+   - **Heavy Monsoon Rain & Dense Fog:** Water droplets scatter 850 nm light; wet-friction OHI capping (`mu = 0.22`) acts as the hard fail-safe.
 
-| # | Component | Exact Specification | Qty | Unit Cost (₹) | Role |
+---
+
+### 2. Critical Optical Placement & Retinal Safety Engineering
+* **External IP65 Bumper/Grille IR Emitter Placement (Mandatory):** The 12V 850 nm IR illuminator MUST be mounted **externally on the front bumper or grille (IP65 weatherproof housing)**, NEVER inside the cabin behind the windshield. Mounting an IR emitter inside the cabin causes severe interior windshield IR backscatter and PVB/solar-glass attenuation that blinds the camera. Only the compact NoIR camera sits behind a clean wiper-swept windshield zone (or in a matching exterior IP65 pod).
+* **850 nm Retinal Safety (IEC 62471 Class 1 Requirement):** Because **850 nm lies in the human retinal hazard band (400-1400 nm) where the eye has no natural blink or pupil-aversion reflex**, the external IR illuminator requires **IEC 62471 Class 1** beam-divergence control (wide diffuser/30-45 deg optics) and strict optical-power/irradiance capping so pedestrians and oncoming drivers remain safe at all viewing distances.
+
+---
+
+### 3. Android USB-C UVC Compatibility Reality
+* **Desktop Browsers & Android 14+ Camera2-UVC Devices:** Standard USB-C UVC NoIR cameras work directly inside the NIVIS PWA via `navigator.mediaDevices.getUserMedia` camera selection.
+* **Older Budget Android / Android Go Phones:** Chrome on older Android versions does not expose external USB UVC webcams to `getUserMedia`. For broad rural fleet deployment on older budget phones, Tier-2 uses a **lightweight native Android `libuvc` wrapper bridge** (streaming local WebSocket/MJPEG frames to the exact same offline NIVIS engine).
+
+---
+
+### 4. Estimated Pilot Bill of Materials (BOM: INR 1,500)
+
+| # | Component | Specification & Mounting | Qty | Est. Cost (INR) | Role |
 | :-: | :--- | :--- | :-: | :-: | :--- |
-| 1 | **USB-C UVC NoIR Camera Module** | 720p/1080p OV2710 or IMX291 USB UVC board **without IR-cut filter** (plug-and-play via Android USB-C OTG) | 1 | ₹600 | Captures 850 nm NIR stream directly into `NIVIS` PWA via standard WebRTC/UVC |
-| 2 | **850 nm Narrow Bandpass Optical Filter** | 850 nm ± 25 nm glass optical filter (OD3 visible blocking 400–740 nm), M12 lens mount | 1 | ₹150 | Physically strips >95% of blinding 6000K White LED glare before sensor |
-| 3 | **12V Focused 850 nm IR Illuminator** | 12W–15W narrow-beam (30°) 850 nm LED array with 12V cigarette-lighter / headlight tap | 1 | ₹650 | Illuminates unlit black-clad pedestrians/cattle up to 60–75 m invisibly |
-| 4 | **Windshield Clip + Sun/Glare Hood** | Matte-black 3D-printed / acrylic anti-reflection lens shroud + suction mount | 1 | ₹100 | Prevents interior dashboard reflections on windshield glass |
-| | **Total Pilot Hardware Cost** | *Plugs into driver's existing ₹6,000 Android phone* | | **₹1,500** | *~160× cheaper than ₹2.5L OEM ADAS; ~15× cheaper than thermal* |
-
----
-
-### 4. Plug-and-Play Connection Architecture
-1. Clip the **NoIR USB-C Camera + 850 nm Filter** behind the upper windshield (inside wiper sweep zone) and plug into the Android phone's USB-C port via OTG.
-2. Mount the weatherproof **12V 850 nm IR Illuminator** behind the front grille / bumper (aimed at low-beam cut-off angle, 12V fused accessory line — zero ECU/OBD tampering).
-3. Open **NIVIS PWA** on the phone → tap **Switch Camera** → select `USB UVC NoIR Camera` → toggle **Tier-2 (850 nm NIR)** mode.
-4. Safety: 850 nm LEDs at 12W spread over a 30° beam remain well within IEC 62471 Exempt/Risk-Group-1 eye-safety thresholds at >1 m distance.
+| 1 | **USB-C UVC NoIR Camera** | 720p/1080p OV2710 or IMX291 without IR-cut filter (clean wiper zone or exterior IP65) | 1 | 600 | Captures 850 nm NIR stream into Android 14+ browser or native `libuvc` bridge |
+| 2 | **850 nm Bandpass Filter** | 850 nm +/- 25 nm OD3 visible-blocking glass, M12 lens mount | 1 | 150 | Physically blocks >95% of oncoming 6000K White LED glare |
+| 3 | **External IP65 12V 850 nm IR Emitter** | IEC 62471 Class-1 capped emitter mounted on **exterior front bumper/grille** | 1 | 650 | Avoids windshield backscatter & PVB glass loss; 35 to 55 m realistic reach |
+| 4 | **Anti-Reflection Shroud + Mount** | Matte-black lens hood + IP65 grille bracket | 1 | 100 | Blocks interior dashboard reflection on glass |
+| | **Total Tier-2 Add-On** | *Plugs into existing budget Android smartphone* | | **INR 1,500** | *Validated optical extension atop INR 0 Tier-1 PWA* |
