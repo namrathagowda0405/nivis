@@ -1,0 +1,17 @@
+{
+  "name": "NIVIS — Rural Night Speed & Glare Shield",
+  "short_name": "NIVIS",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#05070c",
+  "theme_color": "#05070c",
+  "orientation": "any",
+  "description": "Zero-hardware offline rural night visibility speed shield, glare-veil hazard detector, and CoERS Sanjaya night-audit mapper for budget Android phones.",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

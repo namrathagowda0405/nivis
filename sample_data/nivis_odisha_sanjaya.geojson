@@ -1,0 +1,168 @@
+{
+  "type": "FeatureCollection",
+  "name": "NIVIS_Odisha_Night_Glare_Audit_Sanjaya",
+  "crs": {
+    "type": "name",
+    "properties": {
+      "name": "urn:ogc:def:crs:OGC:1.3:CRS84"
+    }
+  },
+  "features": [
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          85.6168,
+          20.1825
+        ]
+      },
+      "properties": {
+        "hotspot_id": "OD-NH16-KHD-01",
+        "corridor_name": "NH-16 Khurda\u2013Jatni Undivided Transition",
+        "road_type": "National Highway (Rural Fringe)",
+        "district": "Khurda, Odisha",
+        "avg_night_speed_kmh": 84,
+        "measured_visibility_m": 34,
+        "peak_ohi": 2.48,
+        "glare_events_per_night": 41,
+        "dominant_hazard": "Severe oncoming 6000K LED high-beam glare + unauthorized median opening",
+        "recommended_low_cost_fix": "Median anti-glare screen (400m) + solar cat's-eye studs + 50 km/h night zone",
+        "estimated_fix_cost_inr": 145000,
+        "severity": "CRITICAL",
+        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
+        "exported_at_utc": "2026-12-25T08:59:35.902022+00:00"
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          85.2064,
+          19.7542
+        ]
+      },
+      "properties": {
+        "hotspot_id": "OD-NH16-BLG-02",
+        "corridor_name": "NH-16 Tangi\u2013Balugaon Rural Market Stretch",
+        "road_type": "National Highway (Rural Village Crossing)",
+        "district": "Khurda, Odisha",
+        "avg_night_speed_kmh": 88,
+        "measured_visibility_m": 39,
+        "peak_ohi": 2.31,
+        "glare_events_per_night": 36,
+        "dominant_hazard": "Stray cattle on warm asphalt + parked unlit trucks near dhabas",
+        "recommended_low_cost_fix": "Solar high-mast lighting at village entry + paved truck lay-by + rumble strips",
+        "estimated_fix_cost_inr": 210000,
+        "severity": "CRITICAL",
+        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
+        "exported_at_utc": "2026-12-25T08:59:35.902043+00:00"
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          85.0956,
+          19.5174
+        ]
+      },
+      "properties": {
+        "hotspot_id": "OD-NH16-RMB-03",
+        "corridor_name": "NH-16 Barkul\u2013Rambha Curve Corridor",
+        "road_type": "National Highway (Curved Rural Stretch)",
+        "district": "Ganjam, Odisha",
+        "avg_night_speed_kmh": 79,
+        "measured_visibility_m": 31,
+        "peak_ohi": 2.18,
+        "glare_events_per_night": 29,
+        "dominant_hazard": "Blind horizontal curve + blinding truck glare + dead retroreflective chevrons",
+        "recommended_low_cost_fix": "Replace 18 Class-XI retroreflective chevron boards + curve solar blinkers",
+        "estimated_fix_cost_inr": 68000,
+        "severity": "HIGH",
+        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
+        "exported_at_utc": "2026-12-25T08:59:35.902048+00:00"
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          85.9815,
+          19.862
+        ]
+      },
+      "properties": {
+        "hotspot_id": "OD-SH13-PRK-04",
+        "corridor_name": "SH-13 Puri\u2013Konark Unlit Rural Coastal Road",
+        "road_type": "Untolled Rural 2-Lane State Highway",
+        "district": "Puri, Odisha",
+        "avg_night_speed_kmh": 74,
+        "measured_visibility_m": 36,
+        "peak_ohi": 1.89,
+        "glare_events_per_night": 24,
+        "dominant_hazard": "Pitch-black zero-streetlight 2-lane road + cyclists & pedestrians in dark clothing",
+        "recommended_low_cost_fix": "Retroreflective edge delineators + village gateway solar lights (300m)",
+        "estimated_fix_cost_inr": 92000,
+        "severity": "HIGH",
+        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
+        "exported_at_utc": "2026-12-25T08:59:35.902052+00:00"
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          85.6231,
+          20.5284
+        ]
+      },
+      "properties": {
+        "hotspot_id": "OD-MDR-ATG-05",
+        "corridor_name": "Cuttack\u2013Athagarh Rural 2-Lane Undivided Road",
+        "road_type": "Untolled Major District Road (Rural)",
+        "district": "Cuttack, Odisha",
+        "avg_night_speed_kmh": 68,
+        "measured_visibility_m": 28,
+        "peak_ohi": 1.96,
+        "glare_events_per_night": 19,
+        "dominant_hazard": "Unlit agricultural tractor-trolleys + narrow shoulder + monsoon mist",
+        "recommended_low_cost_fix": "Mandatory retroreflective tape drive at mandis + 45 km/h rural curve advisory",
+        "estimated_fix_cost_inr": 38000,
+        "severity": "HIGH",
+        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
+        "exported_at_utc": "2026-12-25T08:59:35.902055+00:00"
+      }
+    },
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          85.9862,
+          20.5812
+        ]
+      },
+      "properties": {
+        "hotspot_id": "OD-NH16-MNG-06",
+        "corridor_name": "NH-16 Manguli\u2013Chhatia Freight Corridor",
+        "road_type": "National Highway (Overnight Freight Belt)",
+        "district": "Cuttack, Odisha",
+        "avg_night_speed_kmh": 82,
+        "measured_visibility_m": 44,
+        "peak_ohi": 1.62,
+        "glare_events_per_night": 27,
+        "dominant_hazard": "High-speed overnight sleeper buses + halogen/LED mixed glare on wet tar",
+        "recommended_low_cost_fix": "Anti-glare median bushes/screens + overnight OSRTC/fleet OHI audit",
+        "estimated_fix_cost_inr": 115000,
+        "severity": "MODERATE",
+        "data_source": "NIVIS Crowdsourced Offline Phone Telemetry (2 KB/log)",
+        "exported_at_utc": "2026-12-25T08:59:35.902058+00:00"
+      }
+    }
+  ]
+}
