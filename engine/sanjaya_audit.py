@@ -16,6 +16,8 @@ SEEDED_DATA_SOURCE = "SEEDED_ILLUSTRATIVE_DEMO (not field-measured)"
 ALLOWED_INPUT_MODES = ("sim", "video", "camera")
 ALLOWED_COORDINATE_SOURCES = ("device_gps_unverified", "device_gps", "demo_fallback_khurda")
 DEMO_FALLBACK_COORDS = (20.1825, 85.6168)
+FALLBACK_COORD_TOLERANCE = 1e-6
+PUBLIC_COORD_DECIMALS = 3
 
 # Seeded illustrative Odisha corridors (real corridor coordinates; visibility/OHI values are demo seeds, not field measurements)
 ODISHA_NIGHT_CORRIDORS = [
@@ -159,6 +161,7 @@ def build_session_provenance(
     raw_coordinate_source: object,
     has_valid_coords: bool,
     has_visibility: bool,
+    is_exact_fallback_coords: bool = False,
 ) -> dict:
     """
     Validates client-supplied session provenance fields against allowed values
@@ -175,7 +178,7 @@ def build_session_provenance(
     if not has_valid_coords:
         coord_src = "demo_fallback_khurda"
     elif claimed_coord_src == "demo_fallback_khurda":
-        coord_src = "demo_fallback_khurda"
+        coord_src = "demo_fallback_khurda" if is_exact_fallback_coords else "client_supplied_unverified"
     elif mode == "camera" and claimed_coord_src in ("device_gps_unverified", "device_gps"):
         coord_src = "device_gps_unverified"
     elif claimed_coord_src in ("device_gps_unverified", "device_gps"):
@@ -219,7 +222,21 @@ def _is_valid_lat_lon(lat: object, lon: object) -> bool:
         return False
     if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
         return False
-    return math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0
+    try:
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return False
+        return math.isfinite(lat) and math.isfinite(lon)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def is_exact_fallback_coords(lat: object, lon: object, tolerance: float = FALLBACK_COORD_TOLERANCE) -> bool:
+    if not _is_valid_lat_lon(lat, lon):
+        return False
+    return (
+        abs(float(lat) - DEMO_FALLBACK_COORDS[0]) <= tolerance
+        and abs(float(lon) - DEMO_FALLBACK_COORDS[1]) <= tolerance
+    )
 
 
 def build_sanjaya_geojson(extra_events: list[dict] | None = None) -> dict:
@@ -273,6 +290,7 @@ def build_sanjaya_geojson(extra_events: list[dict] | None = None) -> dict:
                     "is_seeded": is_seeded,
                     "input_mode": pt.get("input_mode", "seeded" if is_seeded else "unknown"),
                     "coordinate_source": pt.get("coordinate_source", "corridor_reference_coords" if is_seeded else "unspecified"),
+                    "coordinate_precision": pt.get("coordinate_precision", "corridor_reference" if is_seeded else "unspecified"),
                     "visibility_basis": visibility_basis,
                     "gps_accuracy_m": pt.get("gps_accuracy_m"),
                     "data_source": data_source,
