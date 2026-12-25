@@ -95,6 +95,7 @@ let simulateOccluded = false;
 let liveStream = null;
 let cameraStartSeq = 0;
 let geoWatchId = null;
+let geoWatchSeq = 0;
 let activeVideoObjectUrl = null;
 let latestMetrics = null;
 let sanjayaMap = null;
@@ -136,8 +137,23 @@ function generateIdempotencyKey() {
   if (typeof globalThis.crypto?.randomUUID === "function") {
     return globalThis.crypto.randomUUID();
   }
+  let entropy;
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    const bytes = new Uint8Array(12);
+    globalThis.crypto.getRandomValues(bytes);
+    entropy = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  } else {
+    entropy = Math.random().toString(36).slice(2, 12);
+  }
   logKeySeq++;
-  return `nivis-log-${Date.now()}-${logKeySeq}`;
+  return `nivis-log-${Date.now()}-${entropy}-${logKeySeq}`;
+}
+
+function isGpsBearingPayload(payload) {
+  return Boolean(
+    payload &&
+      (payload.gps_consent === true || payload.coordinate_source === "device_gps_unverified")
+  );
 }
 
 // Elements
@@ -290,9 +306,10 @@ async function startCamera(deviceId = null) {
         navigator.geolocation.clearWatch(geoWatchId);
         geoWatchId = null;
       }
+      const watchToken = ++geoWatchSeq;
       geoWatchId = navigator.geolocation.watchPosition(
         (pos) => {
-          if (geoWatchId === null) return;
+          if (watchToken !== geoWatchSeq || geoWatchId === null) return;
           gpsState.lat = pos.coords.latitude;
           gpsState.lon = pos.coords.longitude;
           gpsState.accuracyM = pos.coords.accuracy;
@@ -346,6 +363,7 @@ document.getElementById("videoUpload").addEventListener("change", async (e) => {
 
 function stopMedia() {
   cameraStartSeq++;
+  geoWatchSeq++;
   if (geoWatchId !== null && "geolocation" in navigator) {
     navigator.geolocation.clearWatch(geoWatchId);
     geoWatchId = null;
@@ -390,10 +408,25 @@ function setLogBtnStatus(text, resetAfterMs = 2200) {
   }
 }
 
+if (gpsConsentCheckbox) {
+  gpsConsentCheckbox.addEventListener("change", () => {
+    if (!gpsConsentCheckbox.checked && isGpsBearingPayload(pendingLogPayload)) {
+      pendingLogPayload = null;
+      setLogBtnStatus("Pending GPS log cleared");
+    }
+  });
+}
+
 // Log current high-OHI / glare event to Sanjaya backend
 document.getElementById("btnLogSanjaya").addEventListener("click", async () => {
   const btn = document.getElementById("btnLogSanjaya");
   if (isLoggingSanjaya) return;
+
+  if (isGpsBearingPayload(pendingLogPayload) && !gpsConsentCheckbox?.checked) {
+    pendingLogPayload = null;
+    setLogBtnStatus("Consent revoked - log cleared");
+    return;
+  }
 
   let payload = pendingLogPayload;
   if (!payload) {
@@ -464,6 +497,10 @@ document.getElementById("btnLogSanjaya").addEventListener("click", async () => {
       return;
     }
     const out = await res.json();
+    if (!out || typeof out !== "object" || !Number.isFinite(out.total_live_logs)) {
+      setLogBtnStatus("Log failed - retry");
+      return;
+    }
     pendingLogPayload = null;
     if (out.status === "duplicate") {
       setLogBtnStatus(`Already logged #${out.total_live_logs}`);
@@ -962,8 +999,22 @@ async function initOrRefreshMap() {
 
 // TAB 3: Controlled Synthetic Benchmark Loader
 async function loadBenchmarks() {
-  const res = await fetch("/api/benchmark");
-  const data = await res.json();
+  let data;
+  try {
+    const res = await fetch("/api/benchmark");
+    if (!res.ok) {
+      document.getElementById("benchCpuPill").textContent = `Benchmark unavailable (HTTP ${res.status})`;
+      return;
+    }
+    data = await res.json();
+  } catch {
+    document.getElementById("benchCpuPill").textContent = "Benchmark unavailable (offline)";
+    return;
+  }
+  if (!data || !data.summary || !Array.isArray(data.scenarios)) {
+    document.getElementById("benchCpuPill").textContent = "Benchmark unavailable (invalid data)";
+    return;
+  }
   document.getElementById("benchCpuPill").textContent =
     `Python CPU: median ${data.summary.median_cpu_ms_per_frame} ms (p95 ${data.summary.p95_cpu_ms_per_frame} ms)`;
 

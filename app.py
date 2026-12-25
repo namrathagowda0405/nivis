@@ -14,8 +14,10 @@ import os
 import sys
 import math
 import mimetypes
+import threading
+import time
 from collections import OrderedDict
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -33,29 +35,35 @@ from engine.sanjaya_audit import (
 
 MAX_BODY_BYTES = 65536
 MAX_DRAIN_BYTES = 131072
+MAX_CONTENT_LENGTH_DIGITS = 10
 MAX_IDEMPOTENCY_KEY_LEN = 128
 MAX_LIVE_EVENTS = 500
 REQUEST_TIMEOUT_S = 5.0
 
+ALLOWED_SENSOR_TIERS = {"tier1_phone_rgb", "tier2_nir_850nm"}
+ALLOWED_LIGHTING_REGIMES = {"night_glare", "night_dark", "daytime"}
+ALLOWED_ONCOMING_LAMP_TYPES = {"white_led", "halogen", "none"}
+
 # Ephemeral in-memory storage (bounded to the newest MAX_LIVE_EVENTS records).
+# Synchronized with STATE_LOCK for ThreadingHTTPServer.
 # Deduplication is only guaranteed while an event remains retained and before process restart.
+STATE_LOCK = threading.Lock()
 LIVE_LOGGED_EVENTS: list[dict] = []
 LOG_IDEMPOTENCY_INDEX: OrderedDict[str, dict] = OrderedDict()
 EVENT_ID_TO_IDEM_KEY: dict[str, str] = {}
 LIVE_EVENT_SEQ: int = 0
 
 
-def _record_live_event(event: dict, idempotency_key: str | None) -> None:
+def _record_live_event_locked(event: dict, idempotency_key: str) -> None:
     while len(LIVE_LOGGED_EVENTS) >= MAX_LIVE_EVENTS:
         evicted = LIVE_LOGGED_EVENTS.pop(0)
         evicted_key = EVENT_ID_TO_IDEM_KEY.pop(evicted["id"], None)
         if evicted_key is not None:
             LOG_IDEMPOTENCY_INDEX.pop(evicted_key, None)
     LIVE_LOGGED_EVENTS.append(event)
-    if idempotency_key is not None:
-        LOG_IDEMPOTENCY_INDEX[idempotency_key] = event
-        LOG_IDEMPOTENCY_INDEX.move_to_end(idempotency_key)
-        EVENT_ID_TO_IDEM_KEY[event["id"]] = idempotency_key
+    LOG_IDEMPOTENCY_INDEX[idempotency_key] = event
+    LOG_IDEMPOTENCY_INDEX.move_to_end(idempotency_key)
+    EVENT_ID_TO_IDEM_KEY[event["id"]] = idempotency_key
 
 
 def _parse_optional_float(value) -> float | None:
@@ -75,11 +83,137 @@ def _clean_text(value, default: str) -> str:
     return text if text else default
 
 
+class _DeadlineReader:
+    """Wraps socket rfile to enforce a total wall-clock deadline across request-line, headers, body, and draining."""
+
+    def __init__(self, raw_rfile, sock, deadline: float):
+        self._raw = raw_rfile
+        self._sock = sock
+        self._deadline = deadline
+        self._buf = bytearray()
+
+    def set_deadline(self, deadline: float) -> None:
+        self._deadline = deadline
+
+    def _fill(self, max_bytes: int = 4096) -> int:
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("Request deadline exceeded")
+        self._sock.settimeout(rem)
+        chunk = self._raw.read1(max_bytes)
+        if chunk:
+            self._buf.extend(chunk)
+        return len(chunk)
+
+    def readline(self, limit: int = -1) -> bytes:
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                end = nl + 1
+                if limit >= 0 and end > limit:
+                    end = limit
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            if limit >= 0 and len(self._buf) >= limit:
+                out = bytes(self._buf[:limit])
+                del self._buf[:limit]
+                return out
+            if self._fill() == 0:
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+
+    def read1(self, limit: int = 4096) -> bytes:
+        if self._buf:
+            n = len(self._buf) if limit < 0 else min(len(self._buf), limit)
+            out = bytes(self._buf[:n])
+            del self._buf[:n]
+            return out
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("Request deadline exceeded")
+        self._sock.settimeout(rem)
+        return self._raw.read1(4096 if limit < 0 else limit)
+
+    def read(self, limit: int = -1) -> bytes:
+        out = bytearray()
+        while limit < 0 or len(out) < limit:
+            want = 4096 if limit < 0 else min(limit - len(out), 4096)
+            chunk = self.read1(want)
+            if not chunk:
+                break
+            out.extend(chunk)
+        return bytes(out)
+
+    def close(self) -> None:
+        self._raw.close()
+
+
 class NivisHandler(SimpleHTTPRequestHandler):
     timeout = REQUEST_TIMEOUT_S
 
     def __init__(self, *args, **kwargs):
+        self._req_deadline = 0.0
+        self._response_started = False
         super().__init__(*args, directory=os.path.join(ROOT_DIR, "static"), **kwargs)
+
+    def setup(self):
+        super().setup()
+        self._req_deadline = time.monotonic() + REQUEST_TIMEOUT_S
+        self.rfile = _DeadlineReader(self.rfile, self.connection, self._req_deadline)
+
+    def send_response(self, code, message=None):
+        self._response_started = True
+        super().send_response(code, message)
+
+    def parse_request(self):
+        try:
+            return super().parse_request()
+        except TimeoutError:
+            self.close_connection = True
+            if not self._response_started:
+                if not getattr(self, "request_version", None) or self.request_version == "HTTP/0.9":
+                    self.request_version = self.protocol_version
+                try:
+                    self._send_json({"error": "Request read timed out"}, status=408)
+                except OSError:
+                    pass
+            return False
+
+    def handle_one_request(self):
+        self._req_deadline = time.monotonic() + REQUEST_TIMEOUT_S
+        self._response_started = False
+        if isinstance(self.rfile, _DeadlineReader):
+            self.rfile.set_deadline(self._req_deadline)
+        try:
+            return super().handle_one_request()
+        except TimeoutError:
+            self.close_connection = True
+            if not self._response_started:
+                try:
+                    self._send_json({"error": "Request read timed out"}, status=408)
+                except OSError:
+                    pass
+        except OSError:
+            self.close_connection = True
+
+    def _read_exact_with_deadline(self, length: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < length:
+            chunk = self.rfile.read1(min(length - len(buf), 4096))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _drain_with_deadline(self, length: int) -> None:
+        remaining = min(length, MAX_DRAIN_BYTES)
+        while remaining > 0:
+            chunk = self.rfile.read1(min(remaining, 16384))
+            if not chunk:
+                break
+            remaining -= len(chunk)
 
     def _send_json(self, payload: dict | list, status: int = 200):
         raw = json.dumps(payload, indent=2).encode("utf-8")
@@ -121,10 +255,14 @@ class NivisHandler(SimpleHTTPRequestHandler):
             return self._send_json(data)
 
         if path == "/api/sanjaya/geojson":
-            return self._send_json(build_sanjaya_geojson(LIVE_LOGGED_EVENTS))
+            with STATE_LOCK:
+                snapshot = list(LIVE_LOGGED_EVENTS)
+            return self._send_json(build_sanjaya_geojson(snapshot))
 
         if path == "/api/sanjaya/download":
-            payload = build_sanjaya_geojson(LIVE_LOGGED_EVENTS)
+            with STATE_LOCK:
+                snapshot = list(LIVE_LOGGED_EVENTS)
+            payload = build_sanjaya_geojson(snapshot)
             raw = json.dumps(payload, indent=2).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/geo+json")
@@ -135,7 +273,9 @@ class NivisHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/corridors":
-            return self._send_json({"corridors": ODISHA_NIGHT_CORRIDORS + LIVE_LOGGED_EVENTS})
+            with STATE_LOCK:
+                snapshot = list(LIVE_LOGGED_EVENTS)
+            return self._send_json({"corridors": ODISHA_NIGHT_CORRIDORS + snapshot})
 
         if path == "/assets/benchmark_charts.png":
             return self._send_file(os.path.join(ROOT_DIR, "results", "benchmark_charts.png"))
@@ -149,6 +289,32 @@ class NivisHandler(SimpleHTTPRequestHandler):
         global LIVE_EVENT_SEQ
         parsed = urlparse(self.path)
 
+        if self._req_deadline and time.monotonic() >= self._req_deadline:
+            self.close_connection = True
+            return self._send_json({"error": "Request read timed out"}, status=408)
+
+        # Same-origin / CSRF defense: validate Origin (when present) and require application/json
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            origin_clean = origin.strip()
+            host_header = (self.headers.get("Host") or "").strip().lower()
+            parsed_origin = urlparse(origin_clean)
+            if (
+                not origin_clean
+                or origin_clean.lower() == "null"
+                or parsed_origin.scheme not in ("http", "https")
+                or not parsed_origin.netloc
+                or not host_header
+                or parsed_origin.netloc.lower() != host_header
+            ):
+                self.close_connection = True
+                return self._send_json({"error": "Cross-origin POST rejected"}, status=403)
+
+        content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "application/json":
+            self.close_connection = True
+            return self._send_json({"error": "Content-Type must be application/json"}, status=415)
+
         if self.headers.get("Transfer-Encoding") is not None:
             self.close_connection = True
             return self._send_json({"error": "Transfer-Encoding is not supported"}, status=501)
@@ -161,26 +327,30 @@ class NivisHandler(SimpleHTTPRequestHandler):
             length = 0
         else:
             raw_len = cl_headers[0].strip()
-            if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
+            if (
+                not raw_len
+                or len(raw_len) > MAX_CONTENT_LENGTH_DIGITS
+                or not raw_len.isascii()
+                or not raw_len.isdigit()
+            ):
                 self.close_connection = True
                 return self._send_json({"error": "Invalid Content-Length header"}, status=400)
             length = int(raw_len)
 
+        if length == 0:
+            self.close_connection = True
+            return self._send_json({"error": "Request body is required"}, status=400)
+
         if length > MAX_BODY_BYTES:
             self.close_connection = True
             try:
-                remaining = min(length, MAX_DRAIN_BYTES)
-                while remaining > 0:
-                    chunk = self.rfile.read(min(remaining, 16384))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
+                self._drain_with_deadline(length)
             except (TimeoutError, OSError):
                 pass
             return self._send_json({"error": f"Request body too large (max {MAX_BODY_BYTES} bytes)"}, status=413)
 
         try:
-            body = self.rfile.read(length) if length > 0 else b"{}"
+            body = self._read_exact_with_deadline(length)
         except (TimeoutError, OSError):
             self.close_connection = True
             return self._send_json({"error": "Request body read timed out"}, status=408)
@@ -191,7 +361,7 @@ class NivisHandler(SimpleHTTPRequestHandler):
 
         try:
             data = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             return self._send_json({"error": "Invalid JSON body"}, status=400)
         if not isinstance(data, dict):
             return self._send_json({"error": "JSON body must be an object"}, status=400)
@@ -227,12 +397,21 @@ class NivisHandler(SimpleHTTPRequestHandler):
 
             vehicle_class, ok_vc = _str_or_default("vehicle_class", "car", set(VEHICLE_PROFILES.keys()))
             weather, ok_w = _str_or_default("weather", "dry", set(WEATHER_FRICTION.keys()))
-            sensor_tier, ok_st = _str_or_default("sensor_tier", "tier1_phone_rgb")
-            lighting_regime, ok_lr = _str_or_default("lighting_regime", "night_glare")
-            oncoming_lamp_type, ok_lt = _str_or_default("oncoming_lamp_type", "white_led")
+            sensor_tier, ok_st = _str_or_default("sensor_tier", "tier1_phone_rgb", ALLOWED_SENSOR_TIERS)
+            lighting_regime, ok_lr = _str_or_default("lighting_regime", "night_glare", ALLOWED_LIGHTING_REGIMES)
+            oncoming_lamp_type, ok_lt = _str_or_default("oncoming_lamp_type", "white_led", ALLOWED_ONCOMING_LAMP_TYPES)
             camera_unass_reason, ok_ur = _str_or_default("camera_unassessable_reason", None)
+            raw_live_gps = data.get("live_gps_mode")
+            if raw_live_gps is not None and not isinstance(raw_live_gps, bool):
+                return self._send_json({"error": "live_gps_mode must be a boolean"}, status=400)
+            live_gps_mode = bool(raw_live_gps) if raw_live_gps is not None else False
             if not all((ok_vc, ok_w, ok_st, ok_lr, ok_lt, ok_ur)):
                 return self._send_json({"error": "Invalid string/enum parameter in /api/physics request"}, status=400)
+            if speed_kmh is None and not live_gps_mode and camera_unass_reason is None:
+                return self._send_json(
+                    {"error": "speed_kmh is required unless live_gps_mode or camera_unassessable_reason is set"},
+                    status=400,
+                )
 
             res = evaluate_speed_safety(
                 speed_kmh=speed_kmh,
@@ -247,7 +426,7 @@ class NivisHandler(SimpleHTTPRequestHandler):
                 curve_radius_m=curve_radius_m,
                 posted_speed_limit_kmh=posted_limit,
                 camera_unassessable_reason=camera_unass_reason,
-                live_gps_mode=bool(data.get("live_gps_mode", False)),
+                live_gps_mode=live_gps_mode,
                 gps_age_s=gps_age_s,
                 gps_accuracy_m=gps_accuracy_m,
             )
@@ -255,22 +434,25 @@ class NivisHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/sanjaya/log":
             raw_key = data.get("idempotency_key")
-            idempotency_key = None
-            if raw_key is not None:
-                if not isinstance(raw_key, str):
-                    return self._send_json({"error": "idempotency_key must be a string"}, status=400)
-                cleaned_key = raw_key.strip()
-                if cleaned_key:
-                    if len(cleaned_key) > MAX_IDEMPOTENCY_KEY_LEN:
-                        return self._send_json({"error": "idempotency_key too long"}, status=400)
-                    idempotency_key = cleaned_key
-                    if idempotency_key in LOG_IDEMPOTENCY_INDEX:
-                        return self._send_json({
-                            "status": "duplicate",
-                            "duplicate": True,
-                            "event": LOG_IDEMPOTENCY_INDEX[idempotency_key],
-                            "total_live_logs": len(LIVE_LOGGED_EVENTS),
-                        })
+            if not isinstance(raw_key, str):
+                return self._send_json(
+                    {"error": "A non-empty string idempotency_key (max 128 chars) is required"},
+                    status=400,
+                )
+            idempotency_key = raw_key.strip()
+            if not idempotency_key or len(idempotency_key) > MAX_IDEMPOTENCY_KEY_LEN:
+                return self._send_json(
+                    {"error": "A non-empty string idempotency_key (max 128 chars) is required"},
+                    status=400,
+                )
+            with STATE_LOCK:
+                if idempotency_key in LOG_IDEMPOTENCY_INDEX:
+                    return self._send_json({
+                        "status": "duplicate",
+                        "duplicate": True,
+                        "event": LOG_IDEMPOTENCY_INDEX[idempotency_key],
+                        "total_live_logs": len(LIVE_LOGGED_EVENTS),
+                    })
 
             raw_lat = _parse_optional_float(data.get("lat"))
             raw_lon = _parse_optional_float(data.get("lon"))
@@ -287,19 +469,12 @@ class NivisHandler(SimpleHTTPRequestHandler):
             fallback_match = is_exact_fallback_coords(raw_lat, raw_lon) if has_valid_coords else False
 
             # Authoritative server-side GPS consent gate:
-            # Non-fallback coordinates are rejected (HTTP 400, never misclassified as demo fallback) when:
-            #   - gps_consent is explicitly False (or non-bool when claiming device GPS)
-            #   - input_mode is "camera" without explicit gps_consent=True
-            #   - coordinate_source claims device_gps / device_gps_unverified without explicit gps_consent=True
-            if has_valid_coords and not fallback_match:
-                is_device_claim = raw_coord_src in ("device_gps_unverified", "device_gps")
-                is_camera_mode = raw_mode == "camera"
-                explicit_refusal = raw_gps_consent is False
-                if explicit_refusal or ((is_device_claim or is_camera_mode) and not gps_consent_granted):
-                    return self._send_json(
-                        {"error": "Explicit gps_consent=true is required to store non-fallback device coordinates"},
-                        status=400,
-                    )
+            # EVERY non-fallback coordinate requires affirmative gps_consent=True.
+            if has_valid_coords and not fallback_match and not gps_consent_granted:
+                return self._send_json(
+                    {"error": "Affirmative gps_consent=true is required to store non-fallback coordinates"},
+                    status=400,
+                )
 
             speed_val = _parse_optional_float(data.get("speed_kmh"))
             d_vis_val = _parse_optional_float(data.get("d_vis_m"))
@@ -340,33 +515,42 @@ class NivisHandler(SimpleHTTPRequestHandler):
                 if provenance["coordinate_source"] == "demo_fallback_khurda"
                 else "Odisha Corridor (Session Log)"
             )
-            LIVE_EVENT_SEQ += 1
-            event = {
-                "id": f"LIVE-LOG-{LIVE_EVENT_SEQ:02d}",
-                "name": _clean_text(data.get("name"), "Session Night-Glare Event"),
-                "road_type": provenance["road_type"],
-                "district": _clean_text(data.get("district"), default_district),
-                "lat": lat,
-                "lon": lon,
-                "avg_night_speed_kmh": round(speed_val, 1) if speed_val is not None else None,
-                "measured_d_vis_m": round(d_vis_val, 1) if d_vis_val is not None else None,
-                "peak_ohi": round(ohi_val, 2) if ohi_val is not None else None,
-                "glare_events_per_night": 1,
-                "dominant_hazard": _clean_text(data.get("hazard"), "High OHI / glare session event (unverified)"),
-                "recommended_fix": "Audit for anti-glare screen / retroreflective studs / night speed limit",
-                "est_fix_cost_inr": 85000,
-                "severity": severity,
-                "record_type": provenance["record_type"],
-                "is_seeded": provenance["is_seeded"],
-                "input_mode": provenance["input_mode"],
-                "coordinate_source": provenance["coordinate_source"],
-                "coordinate_precision": coord_precision,
-                "visibility_basis": provenance["visibility_basis"],
-                "gps_accuracy_m": round(gps_acc_val, 1) if gps_acc_val is not None else None,
-                "data_source": provenance["data_source"],
-            }
-            _record_live_event(event, idempotency_key)
-            return self._send_json({"status": "logged", "duplicate": False, "event": event, "total_live_logs": len(LIVE_LOGGED_EVENTS)})
+            with STATE_LOCK:
+                if idempotency_key in LOG_IDEMPOTENCY_INDEX:
+                    return self._send_json({
+                        "status": "duplicate",
+                        "duplicate": True,
+                        "event": LOG_IDEMPOTENCY_INDEX[idempotency_key],
+                        "total_live_logs": len(LIVE_LOGGED_EVENTS),
+                    })
+                LIVE_EVENT_SEQ += 1
+                event = {
+                    "id": f"LIVE-LOG-{LIVE_EVENT_SEQ:02d}",
+                    "name": _clean_text(data.get("name"), "Session Night-Glare Event"),
+                    "road_type": provenance["road_type"],
+                    "district": _clean_text(data.get("district"), default_district),
+                    "lat": lat,
+                    "lon": lon,
+                    "avg_night_speed_kmh": round(speed_val, 1) if speed_val is not None else None,
+                    "measured_d_vis_m": round(d_vis_val, 1) if d_vis_val is not None else None,
+                    "peak_ohi": round(ohi_val, 2) if ohi_val is not None else None,
+                    "glare_events_per_night": 1,
+                    "dominant_hazard": _clean_text(data.get("hazard"), "High OHI / glare session event (unverified)"),
+                    "recommended_fix": "Audit for anti-glare screen / retroreflective studs / night speed limit",
+                    "est_fix_cost_inr": 85000,
+                    "severity": severity,
+                    "record_type": provenance["record_type"],
+                    "is_seeded": provenance["is_seeded"],
+                    "input_mode": provenance["input_mode"],
+                    "coordinate_source": provenance["coordinate_source"],
+                    "coordinate_precision": coord_precision,
+                    "visibility_basis": provenance["visibility_basis"],
+                    "gps_accuracy_m": round(gps_acc_val, 1) if gps_acc_val is not None else None,
+                    "data_source": provenance["data_source"],
+                }
+                _record_live_event_locked(event, idempotency_key)
+                total_logs = len(LIVE_LOGGED_EVENTS)
+            return self._send_json({"status": "logged", "duplicate": False, "event": event, "total_live_logs": total_logs})
 
         self.send_error(404, "Endpoint not found")
 
@@ -377,7 +561,8 @@ class NivisHandler(SimpleHTTPRequestHandler):
 
 def main():
     port = int(os.environ.get("PORT", "8000"))
-    server = HTTPServer(("0.0.0.0", port), NivisHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), NivisHandler)
+    server.daemon_threads = True
     print("=" * 72)
     print(f" NIVIS Offline Mobile PWA & Audit Server running!")
     print(f"   -> Open on this PC : http://localhost:{port}")

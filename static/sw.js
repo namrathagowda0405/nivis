@@ -1,5 +1,5 @@
 const CACHE_PREFIX = "nivis-";
-const CACHE_NAME = "nivis-v4-security-hardening";
+const CACHE_NAME = "nivis-v5-origin-isolation";
 const ASSETS = [
   "/",
   "/index.html",
@@ -48,6 +48,9 @@ self.addEventListener("fetch", (event) => {
   }
   if (reqUrl.pathname.startsWith("/api/")) return;
   event.respondWith(
-    caches.match(event.request).then((cached) => cached || fetch(event.request))
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.match(event.request))
+      .then((cached) => cached || fetch(event.request))
   );
 });
