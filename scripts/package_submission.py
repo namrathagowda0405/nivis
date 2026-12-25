@@ -110,12 +110,40 @@ def _read_iso_box_header(fp, offset: int, file_size: int) -> tuple[int, bytes, i
     return box_size, box_type, hdr_len
 
 
+def _has_valid_moov_children(fp, moov_offset: int, moov_size: int, moov_hdr_len: int) -> bool:
+    """Confirm moov box contains required mvhd and trak child boxes within its bounds."""
+    end = moov_offset + moov_size
+    pos = moov_offset + moov_hdr_len
+    children: set[bytes] = set()
+    for _ in range(128):
+        if pos >= end:
+            break
+        child = _read_iso_box_header(fp, pos, end)
+        if child is None:
+            return False
+        csize, ctype, _ = child
+        children.add(ctype)
+        pos += csize
+    return {b"mvhd", b"trak"} <= children
+
+
 def _is_valid_mp4(path: str) -> tuple[bool, str]:
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return False, "invalid video path"
     if not os.path.isfile(path) or os.path.islink(path):
         return False, "file does not exist or is a symlink"
-    sz = os.path.getsize(path)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False, "unable to inspect video file"
+    if not stat.S_ISREG(st.st_mode):
+        return False, "video path is not a regular file"
+    sz = st.st_size
     if sz < 1024:
         return False, f"file too small ({sz} bytes)"
+
+    moov_info: tuple[int, int, int] | None = None
+    mdat_offset: int | None = None
     with open(path, "rb") as f:
         first = _read_iso_box_header(f, 0, sz)
         if first is None:
@@ -137,23 +165,47 @@ def _is_valid_mp4(path: str) -> tuple[bool, str]:
             box = _read_iso_box_header(f, offset, sz)
             if box is None:
                 return False, f"corrupt ISO BMFF box header at offset {offset}"
-            bsize, btype, _ = box
+            bsize, btype, bhdr = box
             seen_boxes.add(btype)
+            if btype == b"moov" and moov_info is None:
+                moov_info = (offset, bsize, bhdr)
+            elif btype == b"mdat" and mdat_offset is None:
+                mdat_offset = offset
             offset += bsize
-        if not ({b"moov", b"mdat"} <= seen_boxes):
+        if not ({b"moov", b"mdat"} <= seen_boxes) or moov_info is None or mdat_offset is None:
             return False, "missing required MP4 'moov'/'mdat' boxes"
+        if not _has_valid_moov_children(f, moov_info[0], moov_info[1], moov_info[2]):
+            return False, "MP4 'moov' box missing required 'mvhd'/'trak' children"
 
-    ffprobe_bin = shutil.which("ffprobe")
-    if ffprobe_bin:
-        probe = subprocess.run(
-            [ffprobe_bin, "-v", "error", "-show_entries", "format=format_name", "-of", "default=nw=1:nk=1", os.path.abspath(path)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            shell=False,
-        )
-        if probe.returncode != 0 or "mp4" not in probe.stdout.lower():
-            return False, "ffprobe rejected video container"
+        # Stream faststart MP4 (moov before mdat) via stdin with a fully static argv list
+        # so neither PATH lookups nor user-controlled filenames enter subprocess arguments.
+        if moov_info[0] < mdat_offset and shutil.which("ffprobe"):
+            f.seek(0)
+            try:
+                probe = subprocess.run(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-protocol_whitelist",
+                        "pipe",
+                        "-show_entries",
+                        "format=format_name",
+                        "-of",
+                        "default=nw=1:nk=1",
+                        "-i",
+                        "pipe:0",
+                    ],
+                    stdin=f,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    shell=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return False, f"ffprobe check failed: {exc}"
+            if probe.returncode != 0 or "mp4" not in probe.stdout.lower():
+                return False, "ffprobe rejected video container"
     return True, f"valid MP4 container ({sz / (1024 * 1024):.2f} MB)"
 
 
