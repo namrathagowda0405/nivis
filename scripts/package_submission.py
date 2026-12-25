@@ -21,6 +21,8 @@ import io
 import json
 import os
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,18 +35,24 @@ from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
 import numpy as np
 from PIL import Image
 
-from docx import Document
-from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
-from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.oxml import OxmlElement, parse_xml
-from docx.oxml.ns import nsdecls, qn
-from docx.shared import Inches, Pt, RGBColor
+try:
+    from docx import Document
+    from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import nsdecls, qn
+    from docx.shared import Inches, Pt, RGBColor
 
-from pptx import Presentation
-from pptx.dml.color import RGBColor as PptRGB
-from pptx.enum.shapes import MSO_SHAPE
-from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
-from pptx.util import Inches as PptIn, Pt as PptPt
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor as PptRGB
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+    from pptx.util import Inches as PptIn, Pt as PptPt
+except ImportError as exc:
+    raise ImportError(
+        "Submission packaging requires optional dev dependencies (python-docx, python-pptx). "
+        "Install them with: python -m pip install -r requirements-dev.txt"
+    ) from exc
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUNDLE_DIR = os.path.join(ROOT_DIR, "submission_bundle")
@@ -74,17 +82,79 @@ def _load_json(rel_path: str) -> dict:
         return json.load(f)
 
 
+def _read_iso_box_header(fp, offset: int, file_size: int) -> tuple[int, bytes, int] | None:
+    """Read an ISO BMFF box header at offset; returns (box_size, box_type, header_len)."""
+    if offset < 0 or offset + 8 > file_size:
+        return None
+    fp.seek(offset)
+    hdr = fp.read(8)
+    if len(hdr) < 8:
+        return None
+    size32, box_type = struct.unpack(">I4s", hdr)
+    if size32 == 1:
+        if offset + 16 > file_size:
+            return None
+        ext = fp.read(8)
+        if len(ext) < 8:
+            return None
+        box_size = struct.unpack(">Q", ext)[0]
+        hdr_len = 16
+    elif size32 == 0:
+        box_size = file_size - offset
+        hdr_len = 8
+    else:
+        box_size = size32
+        hdr_len = 8
+    if box_size < hdr_len or offset + box_size > file_size:
+        return None
+    return box_size, box_type, hdr_len
+
+
 def _is_valid_mp4(path: str) -> tuple[bool, str]:
-    if not os.path.isfile(path):
-        return False, "file does not exist"
+    if not os.path.isfile(path) or os.path.islink(path):
+        return False, "file does not exist or is a symlink"
     sz = os.path.getsize(path)
     if sz < 1024:
         return False, f"file too small ({sz} bytes)"
     with open(path, "rb") as f:
-        head = f.read(64)
-    if b"ftyp" in head[:32]:
-        return True, f"valid MP4 container ({sz / (1024 * 1024):.2f} MB)"
-    return False, "missing MP4 'ftyp' header signature"
+        first = _read_iso_box_header(f, 0, sz)
+        if first is None:
+            return False, "invalid ISO BMFF box header at offset 0"
+        ftyp_size, ftyp_type, hdr_len = first
+        if ftyp_type != b"ftyp" or ftyp_size < hdr_len + 8 or ftyp_size > 1024 or (ftyp_size - hdr_len) % 4 != 0:
+            return False, "invalid leading 'ftyp' box structure"
+        f.seek(hdr_len)
+        major_brand = f.read(4)
+        if len(major_brand) != 4 or not all(32 <= b <= 126 for b in major_brand):
+            return False, "invalid 'ftyp' major brand"
+
+        # Walk top-level boxes to confirm valid container structure (moov/mdat present)
+        offset = ftyp_size
+        seen_boxes: set[bytes] = set()
+        for _ in range(64):
+            if offset >= sz:
+                break
+            box = _read_iso_box_header(f, offset, sz)
+            if box is None:
+                return False, f"corrupt ISO BMFF box header at offset {offset}"
+            bsize, btype, _ = box
+            seen_boxes.add(btype)
+            offset += bsize
+        if not ({b"moov", b"mdat"} <= seen_boxes):
+            return False, "missing required MP4 'moov'/'mdat' boxes"
+
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        probe = subprocess.run(
+            [ffprobe_bin, "-v", "error", "-show_entries", "format=format_name", "-of", "default=nw=1:nk=1", os.path.abspath(path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            shell=False,
+        )
+        if probe.returncode != 0 or "mp4" not in probe.stdout.lower():
+            return False, "ffprobe rejected video container"
+    return True, f"valid MP4 container ({sz / (1024 * 1024):.2f} MB)"
 
 
 # ---------------------------------------------------------------------------
@@ -1187,13 +1257,53 @@ EXCLUDED_PREFIXES = (
 EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".zip", ".swp")
 
 
-def _collect_source_files() -> list[str]:
-    cmd = ["git", "ls-files", "--cached", "--others", "--exclude-standard"]
-    raw = subprocess.check_output(cmd, cwd=ROOT_DIR).decode("utf-8")
+def _validate_repo_regular_file(rel: str, root_real: str) -> str | None:
+    """
+    Resolve a repo-relative path strictly inside root_real and reject symlinks
+    or non-regular files at every segment. Returns absolute path or None.
+    """
+    norm = rel.replace("\\", "/")
+    if not norm or norm.startswith("/") or "\x00" in norm:
+        return None
+    parts = norm.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+
+    cur = root_real
+    for part in parts:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return None
+
+    resolved = os.path.realpath(cur)
+    try:
+        if os.path.commonpath([root_real, resolved]) != root_real or resolved == root_real:
+            return None
+    except ValueError:
+        return None
+
+    try:
+        st = os.lstat(resolved)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return resolved
+
+
+def _collect_source_files(root_dir: str | None = None) -> list[str]:
+    base_dir = os.path.realpath(root_dir or ROOT_DIR)
+    raw = subprocess.check_output(
+        ["git", "ls-files", "--cached", "-z"],
+        cwd=base_dir,
+        shell=False,
+    )
     selected = []
     seen = set()
-    for line in raw.splitlines():
-        rel = line.strip().replace("\\", "/")
+    for entry in raw.split(b"\x00"):
+        if not entry:
+            continue
+        rel = entry.decode("utf-8", errors="strict").replace("\\", "/")
         if not rel or rel in seen:
             continue
         if any(rel.startswith(pref) or f"/{pref}" in rel for pref in EXCLUDED_PREFIXES):
@@ -1202,23 +1312,27 @@ def _collect_source_files() -> list[str]:
             continue
         if os.path.basename(rel).startswith(".") and rel not in (".gitignore",):
             continue
-        abs_fp = os.path.join(ROOT_DIR, rel.replace("/", os.sep))
-        if not os.path.isfile(abs_fp):
+        if _validate_repo_regular_file(rel, base_dir) is None:
             continue
         selected.append(rel)
         seen.add(rel)
     return sorted(selected)
 
 
-def build_source_zip(out_path: str) -> tuple[int, list[str]]:
-    files = _collect_source_files()
+def build_source_zip(out_path: str, root_dir: str | None = None) -> tuple[int, list[str]]:
+    base_dir = os.path.realpath(root_dir or ROOT_DIR)
+    files = _collect_source_files(root_dir=base_dir)
     if "LICENSE" not in files or "ATTRIBUTION.md" not in files:
         raise RuntimeError("Required LICENSE or ATTRIBUTION.md missing from source ZIP file list!")
+    written = []
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for rel in files:
-            abs_fp = os.path.join(ROOT_DIR, rel.replace("/", os.sep))
-            zf.write(abs_fp, arcname=f"VIRAM_Source_Code/{rel}")
-    return len(files), files
+            safe_abs = _validate_repo_regular_file(rel, base_dir)
+            if safe_abs is None:
+                continue
+            zf.write(safe_abs, arcname=f"VIRAM_Source_Code/{rel}")
+            written.append(rel)
+    return len(written), written
 
 
 # ---------------------------------------------------------------------------

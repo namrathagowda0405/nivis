@@ -96,7 +96,7 @@ flowchart LR
 ## 3. Setup, Run, and Tests
 
 ### Prerequisites
-* **Python 3.10+** (tested on Python 3.13.7)
+* **Python 3.11+** (tested on Python 3.13.7; required by `pillow==13.0.0`)
 * Zero GPU, zero PyTorch/CUDA, zero Docker required.
 * Optional for direct `.mp4` decoding in `scripts/evaluate_real_video.py`: `opencv-python` or `ffmpeg` on `PATH` (directories of extracted PNG/JPG frames work with Pillow only).
 
