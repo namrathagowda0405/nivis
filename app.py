@@ -13,11 +13,13 @@ import json
 import os
 import sys
 import math
+import socket
 import mimetypes
 import threading
 import time
 from collections import OrderedDict
-from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+from concurrent.futures import ThreadPoolExecutor
+from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -38,20 +40,68 @@ MAX_DRAIN_BYTES = 131072
 MAX_CONTENT_LENGTH_DIGITS = 10
 MAX_IDEMPOTENCY_KEY_LEN = 128
 MAX_LIVE_EVENTS = 500
+MAX_REVOKED_KEYS = 1000
 REQUEST_TIMEOUT_S = 5.0
+MAX_CONCURRENT_WORKERS = 16
+MAX_PENDING_CONNECTIONS = 32
 
 ALLOWED_SENSOR_TIERS = {"tier1_phone_rgb", "tier2_nir_850nm"}
 ALLOWED_LIGHTING_REGIMES = {"night_glare", "night_dark", "daytime"}
 ALLOWED_ONCOMING_LAMP_TYPES = {"white_led", "halogen", "none"}
 
 # Ephemeral in-memory storage (bounded to the newest MAX_LIVE_EVENTS records).
-# Synchronized with STATE_LOCK for ThreadingHTTPServer.
-# Deduplication is only guaranteed while an event remains retained and before process restart.
+# Synchronized with STATE_LOCK; network I/O is never performed while holding STATE_LOCK.
 STATE_LOCK = threading.Lock()
+BENCHMARK_LOCK = threading.Lock()
 LIVE_LOGGED_EVENTS: list[dict] = []
 LOG_IDEMPOTENCY_INDEX: OrderedDict[str, dict] = OrderedDict()
 EVENT_ID_TO_IDEM_KEY: dict[str, str] = {}
+REVOKED_IDEMPOTENCY_KEYS: OrderedDict[str, None] = OrderedDict()
 LIVE_EVENT_SEQ: int = 0
+
+
+def _discover_local_hosts() -> set[str]:
+    hosts = {"localhost", "127.0.0.1", "[::1]", "::1"}
+    try:
+        hostname = socket.gethostname()
+        if hostname:
+            hosts.add(hostname.lower())
+            for info in socket.getaddrinfo(hostname, None):
+                ip = info[4][0]
+                if ":" in ip:
+                    hosts.add(f"[{ip.lower()}]")
+                else:
+                    hosts.add(ip.lower())
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            local_ip = s.getsockname()[0]
+            if local_ip:
+                hosts.add(local_ip.lower())
+    except OSError:
+        pass
+    return hosts
+
+
+def build_allowed_host_authorities(port: int) -> set[str]:
+    """
+    Explicit allowlist of valid Host authorities (defends against DNS rebinding).
+    Operators deploying behind a reverse proxy can add hosts via NIVIS_ALLOWED_HOSTS
+    (comma-separated, e.g. 'nivis.example.com,nivis.example.com:443').
+    """
+    allowed: set[str] = set()
+    for h in _discover_local_hosts():
+        allowed.add(h)
+        if not (h.startswith("[") and "]:" in h) and (":" not in h or h.startswith("[")):
+            allowed.add(f"{h}:{port}")
+    extra = os.environ.get("NIVIS_ALLOWED_HOSTS", "")
+    for item in extra.split(","):
+        cleaned = item.strip().lower()
+        if cleaned:
+            allowed.add(cleaned)
+    return allowed
 
 
 def _record_live_event_locked(event: dict, idempotency_key: str) -> None:
@@ -64,6 +114,26 @@ def _record_live_event_locked(event: dict, idempotency_key: str) -> None:
     LOG_IDEMPOTENCY_INDEX[idempotency_key] = event
     LOG_IDEMPOTENCY_INDEX.move_to_end(idempotency_key)
     EVENT_ID_TO_IDEM_KEY[event["id"]] = idempotency_key
+
+
+def _revoke_live_event_locked(idempotency_key: str) -> bool:
+    """Tombstone idempotency_key and purge any already-stored event matching it."""
+    while len(REVOKED_IDEMPOTENCY_KEYS) >= MAX_REVOKED_KEYS:
+        REVOKED_IDEMPOTENCY_KEYS.popitem(last=False)
+    REVOKED_IDEMPOTENCY_KEYS[idempotency_key] = None
+    REVOKED_IDEMPOTENCY_KEYS.move_to_end(idempotency_key)
+
+    existing = LOG_IDEMPOTENCY_INDEX.pop(idempotency_key, None)
+    if existing is None:
+        return False
+    ev_id = existing.get("id")
+    if ev_id is not None:
+        EVENT_ID_TO_IDEM_KEY.pop(ev_id, None)
+    for idx, ev in enumerate(LIVE_LOGGED_EVENTS):
+        if ev.get("id") == ev_id:
+            LIVE_LOGGED_EVENTS.pop(idx)
+            break
+    return True
 
 
 def _parse_optional_float(value) -> float | None:
@@ -150,6 +220,75 @@ class _DeadlineReader:
         self._raw.close()
 
 
+class BoundedThreadingHTTPServer(HTTPServer):
+    """
+    Bounded worker-pool HTTP server preventing thread-exhaustion DoS under
+    concurrent slow or heavy clients. Rejects excess admissions with HTTP 503.
+    """
+
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        max_workers: int = MAX_CONCURRENT_WORKERS,
+        max_pending: int = MAX_PENDING_CONNECTIONS,
+        allowed_hosts: set[str] | None = None,
+    ):
+        self._max_workers = max(1, int(max_workers))
+        self._max_pending = max(0, int(max_pending))
+        self._admission_sem = threading.BoundedSemaphore(self._max_workers + self._max_pending)
+        self._executor = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="nivis-http")
+        super().__init__(server_address, RequestHandlerClass)
+        bound_port = self.server_address[1]
+        self.allowed_hosts = allowed_hosts if allowed_hosts is not None else build_allowed_host_authorities(bound_port)
+
+    def _run_request(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+            self._admission_sem.release()
+
+    def process_request(self, request, client_address):
+        if not self._admission_sem.acquire(blocking=False):
+            try:
+                request.settimeout(0.5)
+                body = b'{"error": "Server busy, too many concurrent connections"}'
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Retry-After: 2\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                request.sendall(resp)
+                try:
+                    request.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            except OSError:
+                pass
+            finally:
+                self.close_request(request)
+            return
+        try:
+            self._executor.submit(self._run_request, request, client_address)
+        except RuntimeError:
+            self._admission_sem.release()
+            self.shutdown_request(request)
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+
+
 class NivisHandler(SimpleHTTPRequestHandler):
     timeout = REQUEST_TIMEOUT_S
 
@@ -198,6 +337,48 @@ class NivisHandler(SimpleHTTPRequestHandler):
         except OSError:
             self.close_connection = True
 
+    def _allowed_hosts(self) -> set[str]:
+        hosts = getattr(self.server, "allowed_hosts", None)
+        if hosts is not None:
+            return hosts
+        port = self.server.server_address[1]
+        return build_allowed_host_authorities(port)
+
+    def _expected_scheme(self) -> str:
+        """
+        Determines the externally visible request scheme for strict same-origin checking.
+        Defaults to 'http'. Supports explicit NIVIS_EXTERNAL_SCHEME ('http'|'https') or
+        X-Forwarded-Proto ONLY when NIVIS_TRUST_PROXY=1 is configured.
+        """
+        configured = os.environ.get("NIVIS_EXTERNAL_SCHEME", "").strip().lower()
+        if configured in ("http", "https"):
+            return configured
+        if os.environ.get("NIVIS_TRUST_PROXY", "").strip() == "1":
+            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+            if xfp in ("http", "https"):
+                return xfp
+        return "http"
+
+    def _validate_host_and_origin(self) -> tuple[bool, str | None]:
+        host_header = (self.headers.get("Host") or "").strip().lower()
+        if not host_header or host_header not in self._allowed_hosts():
+            return False, "Disallowed Host header (DNS rebinding protection)"
+
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            origin_clean = origin.strip()
+            parsed_origin = urlparse(origin_clean)
+            expected_scheme = self._expected_scheme()
+            if (
+                not origin_clean
+                or origin_clean.lower() == "null"
+                or parsed_origin.scheme.lower() != expected_scheme
+                or not parsed_origin.netloc
+                or parsed_origin.netloc.lower() != host_header
+            ):
+                return False, "Cross-origin or cross-scheme POST rejected"
+        return True, None
+
     def _read_exact_with_deadline(self, length: int) -> bytes:
         buf = bytearray()
         while len(buf) < length:
@@ -245,13 +426,19 @@ class NivisHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/benchmark":
             report_path = os.path.join(ROOT_DIR, "results", "benchmark_report.json")
-            if not os.path.isfile(report_path):
-                from benchmark_failures import run_benchmark
-                os.chdir(ROOT_DIR)
-                data = run_benchmark()
-            else:
-                with open(report_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+            # Synchronize benchmark generation & reads so concurrent requests never corrupt shared files
+            with BENCHMARK_LOCK:
+                if not os.path.isfile(report_path):
+                    from benchmark_failures import run_benchmark
+                    prev_cwd = os.getcwd()
+                    try:
+                        os.chdir(ROOT_DIR)
+                        data = run_benchmark()
+                    finally:
+                        os.chdir(prev_cwd)
+                else:
+                    with open(report_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
             return self._send_json(data)
 
         if path == "/api/sanjaya/geojson":
@@ -278,7 +465,19 @@ class NivisHandler(SimpleHTTPRequestHandler):
             return self._send_json({"corridors": ODISHA_NIGHT_CORRIDORS + snapshot})
 
         if path == "/assets/benchmark_charts.png":
-            return self._send_file(os.path.join(ROOT_DIR, "results", "benchmark_charts.png"))
+            chart_path = os.path.join(ROOT_DIR, "results", "benchmark_charts.png")
+            with BENCHMARK_LOCK:
+                if not os.path.isfile(chart_path):
+                    self.send_error(404, "File not found")
+                    return
+                with open(chart_path, "rb") as f:
+                    chart_bytes = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(chart_bytes)))
+            self.end_headers()
+            self.wfile.write(chart_bytes)
+            return
 
         if path == "/assets/nir_pod_schematic.svg":
             return self._send_file(os.path.join(ROOT_DIR, "hardware", "nir_pod_schematic.svg"))
@@ -293,22 +492,11 @@ class NivisHandler(SimpleHTTPRequestHandler):
             self.close_connection = True
             return self._send_json({"error": "Request read timed out"}, status=408)
 
-        # Same-origin / CSRF defense: validate Origin (when present) and require application/json
-        origin = self.headers.get("Origin")
-        if origin is not None:
-            origin_clean = origin.strip()
-            host_header = (self.headers.get("Host") or "").strip().lower()
-            parsed_origin = urlparse(origin_clean)
-            if (
-                not origin_clean
-                or origin_clean.lower() == "null"
-                or parsed_origin.scheme not in ("http", "https")
-                or not parsed_origin.netloc
-                or not host_header
-                or parsed_origin.netloc.lower() != host_header
-            ):
-                self.close_connection = True
-                return self._send_json({"error": "Cross-origin POST rejected"}, status=403)
+        # Host allowlist (DNS rebinding defense) + strict scheme & authority Origin validation
+        ok_origin, origin_err = self._validate_host_and_origin()
+        if not ok_origin:
+            self.close_connection = True
+            return self._send_json({"error": origin_err}, status=403)
 
         content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if content_type != "application/json":
@@ -395,6 +583,24 @@ class NivisHandler(SimpleHTTPRequestHandler):
             if not all((ok_s, ok_g, ok_rc, ok_gr, ok_cr, ok_pl, ok_ga, ok_acc)):
                 return self._send_json({"error": "Invalid numeric parameter in /api/physics request"}, status=400)
 
+            # Domain range validation (reject negative speeds, negative GPS age/accuracy, out-of-range ratios)
+            if speed_kmh is not None and not (0.0 <= speed_kmh <= 250.0):
+                return self._send_json({"error": "speed_kmh must be between 0 and 250 km/h"}, status=400)
+            if not (0.0 <= glare_index <= 1.0):
+                return self._send_json({"error": "glare_index must be between 0.0 and 1.0"}, status=400)
+            if not (0.0 <= road_contrast <= 1.0):
+                return self._send_json({"error": "road_contrast must be between 0.0 and 1.0"}, status=400)
+            if not (-0.30 <= grade_fraction <= 0.30):
+                return self._send_json({"error": "grade_fraction must be between -0.30 and 0.30"}, status=400)
+            if curve_radius_m is not None and not (0.0 < curve_radius_m <= 100000.0):
+                return self._send_json({"error": "curve_radius_m must be > 0 and <= 100000 m"}, status=400)
+            if posted_limit is not None and not (5.0 <= posted_limit <= 200.0):
+                return self._send_json({"error": "posted_speed_limit_kmh must be between 5 and 200 km/h"}, status=400)
+            if gps_age_s is not None and not (0.0 <= gps_age_s <= 86400.0):
+                return self._send_json({"error": "gps_age_s must be between 0 and 86400 seconds"}, status=400)
+            if gps_accuracy_m is not None and not (0.0 <= gps_accuracy_m <= 100000.0):
+                return self._send_json({"error": "gps_accuracy_m must be between 0 and 100000 meters"}, status=400)
+
             vehicle_class, ok_vc = _str_or_default("vehicle_class", "car", set(VEHICLE_PROFILES.keys()))
             weather, ok_w = _str_or_default("weather", "dry", set(WEATHER_FRICTION.keys()))
             sensor_tier, ok_st = _str_or_default("sensor_tier", "tier1_phone_rgb", ALLOWED_SENSOR_TIERS)
@@ -432,7 +638,7 @@ class NivisHandler(SimpleHTTPRequestHandler):
             )
             return self._send_json(res.to_dict())
 
-        if parsed.path == "/api/sanjaya/log":
+        if parsed.path == "/api/sanjaya/revoke":
             raw_key = data.get("idempotency_key")
             if not isinstance(raw_key, str):
                 return self._send_json(
@@ -446,13 +652,40 @@ class NivisHandler(SimpleHTTPRequestHandler):
                     status=400,
                 )
             with STATE_LOCK:
-                if idempotency_key in LOG_IDEMPOTENCY_INDEX:
-                    return self._send_json({
+                purged = _revoke_live_event_locked(idempotency_key)
+                total_logs = len(LIVE_LOGGED_EVENTS)
+            return self._send_json({"status": "revoked", "purged": purged, "total_live_logs": total_logs})
+
+        if parsed.path == "/api/sanjaya/log":
+            raw_key = data.get("idempotency_key")
+            if not isinstance(raw_key, str):
+                return self._send_json(
+                    {"error": "A non-empty string idempotency_key (max 128 chars) is required"},
+                    status=400,
+                )
+            idempotency_key = raw_key.strip()
+            if not idempotency_key or len(idempotency_key) > MAX_IDEMPOTENCY_KEY_LEN:
+                return self._send_json(
+                    {"error": "A non-empty string idempotency_key (max 128 chars) is required"},
+                    status=400,
+                )
+
+            dup_resp = None
+            was_revoked = False
+            with STATE_LOCK:
+                if idempotency_key in REVOKED_IDEMPOTENCY_KEYS:
+                    was_revoked = True
+                elif idempotency_key in LOG_IDEMPOTENCY_INDEX:
+                    dup_resp = {
                         "status": "duplicate",
                         "duplicate": True,
-                        "event": LOG_IDEMPOTENCY_INDEX[idempotency_key],
+                        "event": dict(LOG_IDEMPOTENCY_INDEX[idempotency_key]),
                         "total_live_logs": len(LIVE_LOGGED_EVENTS),
-                    })
+                    }
+            if was_revoked:
+                return self._send_json({"error": "Log consent revoked for this idempotency_key", "revoked": True}, status=409)
+            if dup_resp is not None:
+                return self._send_json(dup_resp)
 
             raw_lat = _parse_optional_float(data.get("lat"))
             raw_lon = _parse_optional_float(data.get("lon"))
@@ -468,8 +701,6 @@ class NivisHandler(SimpleHTTPRequestHandler):
             gps_consent_granted = raw_gps_consent is True
             fallback_match = is_exact_fallback_coords(raw_lat, raw_lon) if has_valid_coords else False
 
-            # Authoritative server-side GPS consent gate:
-            # EVERY non-fallback coordinate requires affirmative gps_consent=True.
             if has_valid_coords and not fallback_match and not gps_consent_granted:
                 return self._send_json(
                     {"error": "Affirmative gps_consent=true is required to store non-fallback coordinates"},
@@ -477,6 +708,8 @@ class NivisHandler(SimpleHTTPRequestHandler):
                 )
 
             speed_val = _parse_optional_float(data.get("speed_kmh"))
+            if speed_val is not None and not (0.0 <= speed_val <= 250.0):
+                speed_val = None
             d_vis_val = _parse_optional_float(data.get("d_vis_m"))
             ohi_val = _parse_optional_float(data.get("ohi"))
             gps_acc_val = _parse_optional_float(data.get("gps_accuracy_m"))
@@ -498,7 +731,6 @@ class NivisHandler(SimpleHTTPRequestHandler):
                 lon = DEMO_FALLBACK_COORDS[1]
                 coord_precision = "demo_fallback"
             else:
-                # Coarsen shared coordinates to 3 decimals (~110 m grid; minimum precision reduction, not anonymity)
                 lat = round(raw_lat, PUBLIC_COORD_DECIMALS)
                 lon = round(raw_lon, PUBLIC_COORD_DECIMALS)
                 coord_precision = "coarsened_3dp_min_reduction"
@@ -515,42 +747,56 @@ class NivisHandler(SimpleHTTPRequestHandler):
                 if provenance["coordinate_source"] == "demo_fallback_khurda"
                 else "Odisha Corridor (Session Log)"
             )
+
+            dup_resp = None
+            was_revoked = False
+            event_copy = None
+            total_logs = 0
             with STATE_LOCK:
-                if idempotency_key in LOG_IDEMPOTENCY_INDEX:
-                    return self._send_json({
+                if idempotency_key in REVOKED_IDEMPOTENCY_KEYS:
+                    was_revoked = True
+                elif idempotency_key in LOG_IDEMPOTENCY_INDEX:
+                    dup_resp = {
                         "status": "duplicate",
                         "duplicate": True,
-                        "event": LOG_IDEMPOTENCY_INDEX[idempotency_key],
+                        "event": dict(LOG_IDEMPOTENCY_INDEX[idempotency_key]),
                         "total_live_logs": len(LIVE_LOGGED_EVENTS),
-                    })
-                LIVE_EVENT_SEQ += 1
-                event = {
-                    "id": f"LIVE-LOG-{LIVE_EVENT_SEQ:02d}",
-                    "name": _clean_text(data.get("name"), "Session Night-Glare Event"),
-                    "road_type": provenance["road_type"],
-                    "district": _clean_text(data.get("district"), default_district),
-                    "lat": lat,
-                    "lon": lon,
-                    "avg_night_speed_kmh": round(speed_val, 1) if speed_val is not None else None,
-                    "measured_d_vis_m": round(d_vis_val, 1) if d_vis_val is not None else None,
-                    "peak_ohi": round(ohi_val, 2) if ohi_val is not None else None,
-                    "glare_events_per_night": 1,
-                    "dominant_hazard": _clean_text(data.get("hazard"), "High OHI / glare session event (unverified)"),
-                    "recommended_fix": "Audit for anti-glare screen / retroreflective studs / night speed limit",
-                    "est_fix_cost_inr": 85000,
-                    "severity": severity,
-                    "record_type": provenance["record_type"],
-                    "is_seeded": provenance["is_seeded"],
-                    "input_mode": provenance["input_mode"],
-                    "coordinate_source": provenance["coordinate_source"],
-                    "coordinate_precision": coord_precision,
-                    "visibility_basis": provenance["visibility_basis"],
-                    "gps_accuracy_m": round(gps_acc_val, 1) if gps_acc_val is not None else None,
-                    "data_source": provenance["data_source"],
-                }
-                _record_live_event_locked(event, idempotency_key)
-                total_logs = len(LIVE_LOGGED_EVENTS)
-            return self._send_json({"status": "logged", "duplicate": False, "event": event, "total_live_logs": total_logs})
+                    }
+                else:
+                    LIVE_EVENT_SEQ += 1
+                    event = {
+                        "id": f"LIVE-LOG-{LIVE_EVENT_SEQ:02d}",
+                        "name": _clean_text(data.get("name"), "Session Night-Glare Event"),
+                        "road_type": provenance["road_type"],
+                        "district": _clean_text(data.get("district"), default_district),
+                        "lat": lat,
+                        "lon": lon,
+                        "avg_night_speed_kmh": round(speed_val, 1) if speed_val is not None else None,
+                        "measured_d_vis_m": round(d_vis_val, 1) if d_vis_val is not None else None,
+                        "peak_ohi": round(ohi_val, 2) if ohi_val is not None else None,
+                        "glare_events_per_night": 1,
+                        "dominant_hazard": _clean_text(data.get("hazard"), "High OHI / glare session event (unverified)"),
+                        "recommended_fix": "Audit for anti-glare screen / retroreflective studs / night speed limit",
+                        "est_fix_cost_inr": 85000,
+                        "severity": severity,
+                        "record_type": provenance["record_type"],
+                        "is_seeded": provenance["is_seeded"],
+                        "input_mode": provenance["input_mode"],
+                        "coordinate_source": provenance["coordinate_source"],
+                        "coordinate_precision": coord_precision,
+                        "visibility_basis": provenance["visibility_basis"],
+                        "gps_accuracy_m": round(gps_acc_val, 1) if gps_acc_val is not None else None,
+                        "data_source": provenance["data_source"],
+                    }
+                    _record_live_event_locked(event, idempotency_key)
+                    event_copy = dict(event)
+                    total_logs = len(LIVE_LOGGED_EVENTS)
+
+            if was_revoked:
+                return self._send_json({"error": "Log consent revoked for this idempotency_key", "revoked": True}, status=409)
+            if dup_resp is not None:
+                return self._send_json(dup_resp)
+            return self._send_json({"status": "logged", "duplicate": False, "event": event_copy, "total_live_logs": total_logs})
 
         self.send_error(404, "Endpoint not found")
 
@@ -561,10 +807,9 @@ class NivisHandler(SimpleHTTPRequestHandler):
 
 def main():
     port = int(os.environ.get("PORT", "8000"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), NivisHandler)
-    server.daemon_threads = True
+    server = BoundedThreadingHTTPServer(("0.0.0.0", port), NivisHandler)
     print("=" * 72)
-    print(f" NIVIS Offline Mobile PWA & Audit Server running!")
+    print(f" NIVIS Offline Mobile PWA & Audit Server running! (workers={MAX_CONCURRENT_WORKERS})")
     print(f"   -> Open on this PC : http://localhost:{port}")
     print(f"   -> Open on Phone   : http://<your-local-wifi-ip>:{port}")
     print(f"   -> Press Ctrl+C to stop")

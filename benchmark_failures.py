@@ -372,8 +372,10 @@ def run_benchmark() -> dict:
     }
 
     os.makedirs("results", exist_ok=True)
-    with open("results/benchmark_report.json", "w", encoding="utf-8") as f:
+    tmp_json = os.path.join("results", f".benchmark_report.{os.getpid()}.tmp")
+    with open(tmp_json, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
+    os.replace(tmp_json, os.path.join("results", "benchmark_report.json"))
 
     save_charts(report)
     print("\n" + "=" * 102)
@@ -442,8 +444,10 @@ def save_charts(report: dict):
     ax2.legend(facecolor="#0f172a", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=8, loc="upper right")
 
     plt.tight_layout(rect=[0, 0, 1, 0.93])
-    plt.savefig("results/benchmark_charts.png", facecolor=fig.get_facecolor())
+    tmp_png = os.path.join("results", f".benchmark_charts.{os.getpid()}.tmp.png")
+    plt.savefig(tmp_png, facecolor=fig.get_facecolor())
     plt.close(fig)
+    os.replace(tmp_png, os.path.join("results", "benchmark_charts.png"))
 
 
 if __name__ == "__main__":

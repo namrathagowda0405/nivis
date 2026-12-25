@@ -238,15 +238,17 @@ def evaluate_speed_safety(
     gps_age_s: Optional[float] = None,
     gps_accuracy_m: Optional[float] = None,
 ) -> SpeedSafetyState:
-    # 1. Fail-Safe UNASSESSABLE Gate (camera occlusion/blur OR stale/inaccurate live GPS)
+    # 1. Fail-Safe UNASSESSABLE Gate (camera occlusion/blur, negative speed/GPS, or stale/inaccurate live GPS)
     unassessable_reason = camera_unassessable_reason
+    if unassessable_reason is None and speed_kmh is not None and speed_kmh < 0.0:
+        unassessable_reason = f"Invalid negative speed ({speed_kmh:.1f} km/h)"
     if unassessable_reason is None and live_gps_mode:
         if speed_kmh is None:
             unassessable_reason = "GPS speed signal missing"
-        elif gps_age_s is not None and gps_age_s > 3.0:
-            unassessable_reason = f"GPS speed stale ({gps_age_s:.1f}s > 3.0s)"
-        elif gps_accuracy_m is not None and gps_accuracy_m > 25.0:
-            unassessable_reason = f"GPS accuracy poor ({gps_accuracy_m:.0f}m > 25m)"
+        elif gps_age_s is not None and (gps_age_s < 0.0 or gps_age_s > 3.0):
+            unassessable_reason = f"GPS speed age invalid/stale ({gps_age_s:.1f}s)"
+        elif gps_accuracy_m is not None and (gps_accuracy_m < 0.0 or gps_accuracy_m > 25.0):
+            unassessable_reason = f"GPS accuracy invalid/poor ({gps_accuracy_m:.0f}m)"
 
     if unassessable_reason is not None:
         return SpeedSafetyState(

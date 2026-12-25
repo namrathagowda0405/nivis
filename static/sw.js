@@ -1,5 +1,5 @@
 const CACHE_PREFIX = "nivis-";
-const CACHE_NAME = "nivis-v5-origin-isolation";
+const CACHE_NAME = "nivis-v6-pr3-sourcery-fixes";
 const ASSETS = [
   "/",
   "/index.html",

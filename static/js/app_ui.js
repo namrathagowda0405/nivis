@@ -104,6 +104,8 @@ let forceOfflineMap = false;
 let mapRefreshSeq = 0;
 let isLoggingSanjaya = false;
 let pendingLogPayload = null;
+let activeLogAbortController = null;
+let activeLogPayload = null;
 let logLabelTimer = null;
 let logKeySeq = 0;
 let gpsState = {
@@ -408,11 +410,34 @@ function setLogBtnStatus(text, resetAfterMs = 2200) {
   }
 }
 
+function revokeGpsLogOnServer(idempotencyKey) {
+  if (!idempotencyKey) return;
+  fetch("/api/sanjaya/revoke", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ idempotency_key: idempotencyKey }),
+  }).catch(() => {});
+}
+
 if (gpsConsentCheckbox) {
   gpsConsentCheckbox.addEventListener("change", () => {
-    if (!gpsConsentCheckbox.checked && isGpsBearingPayload(pendingLogPayload)) {
-      pendingLogPayload = null;
-      setLogBtnStatus("Pending GPS log cleared");
+    if (!gpsConsentCheckbox.checked) {
+      let revoked = false;
+      if (isGpsBearingPayload(activeLogPayload)) {
+        const keyToRevoke = activeLogPayload.idempotency_key;
+        if (activeLogAbortController) {
+          activeLogAbortController.abort();
+        }
+        revokeGpsLogOnServer(keyToRevoke);
+        revoked = true;
+      }
+      if (isGpsBearingPayload(pendingLogPayload)) {
+        pendingLogPayload = null;
+        revoked = true;
+      }
+      if (revoked) {
+        setLogBtnStatus("GPS consent revoked - log cancelled");
+      }
     }
   });
 }
@@ -478,25 +503,45 @@ document.getElementById("btnLogSanjaya").addEventListener("click", async () => {
     pendingLogPayload = payload;
   }
 
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  activeLogAbortController = controller;
+  activeLogPayload = payload;
   isLoggingSanjaya = true;
   btn.disabled = true;
   try {
-    const res = await fetch("/api/sanjaya/log", {
+    const fetchOpts = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    });
+    };
+    if (controller) fetchOpts.signal = controller.signal;
+    const res = await fetch("/api/sanjaya/log", fetchOpts);
+
+    // If user revoked GPS consent while the response was returning, purge server-side and discard
+    if (isGpsBearingPayload(payload) && !gpsConsentCheckbox?.checked) {
+      pendingLogPayload = null;
+      revokeGpsLogOnServer(payload.idempotency_key);
+      setLogBtnStatus("GPS consent revoked - log cancelled");
+      return;
+    }
+
     if (!res.ok) {
-      // Permanent validation/framing errors drop the retained payload; transient/ambiguous errors keep it for retry
-      if (res.status === 400 || res.status === 413 || res.status === 501) {
+      // Permanent validation/revocation/framing errors drop the retained payload; transient errors keep it for retry
+      if (res.status === 400 || res.status === 409 || res.status === 413 || res.status === 501) {
         pendingLogPayload = null;
-        setLogBtnStatus(`Log rejected (${res.status})`);
+        setLogBtnStatus(res.status === 409 ? "GPS consent revoked - cancelled" : `Log rejected (${res.status})`);
       } else {
         setLogBtnStatus(`Log failed (${res.status}) - retry`);
       }
       return;
     }
     const out = await res.json();
+    if (isGpsBearingPayload(payload) && !gpsConsentCheckbox?.checked) {
+      pendingLogPayload = null;
+      revokeGpsLogOnServer(payload.idempotency_key);
+      setLogBtnStatus("GPS consent revoked - log cancelled");
+      return;
+    }
     if (!out || typeof out !== "object" || !Number.isFinite(out.total_live_logs)) {
       setLogBtnStatus("Log failed - retry");
       return;
@@ -508,9 +553,18 @@ document.getElementById("btnLogSanjaya").addEventListener("click", async () => {
       const coordTag = out.event?.coordinate_source === "device_gps_unverified" ? "GPS unverified" : "demo coords";
       setLogBtnStatus(`Logged #${out.total_live_logs} (${coordTag})`);
     }
-  } catch {
-    setLogBtnStatus("Log failed - retry");
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      pendingLogPayload = null;
+      setLogBtnStatus("GPS consent revoked - log cancelled");
+    } else {
+      setLogBtnStatus("Log failed - retry");
+    }
   } finally {
+    if (activeLogAbortController === controller) {
+      activeLogAbortController = null;
+      activeLogPayload = null;
+    }
     isLoggingSanjaya = false;
     btn.disabled = false;
   }
@@ -1011,7 +1065,13 @@ async function loadBenchmarks() {
     document.getElementById("benchCpuPill").textContent = "Benchmark unavailable (offline)";
     return;
   }
-  if (!data || !data.summary || !Array.isArray(data.scenarios)) {
+  if (
+    !data ||
+    !data.summary ||
+    typeof data.summary !== "object" ||
+    !Array.isArray(data.scenarios) ||
+    !Array.isArray(data.summary.honest_limitations)
+  ) {
     document.getElementById("benchCpuPill").textContent = "Benchmark unavailable (invalid data)";
     return;
   }
